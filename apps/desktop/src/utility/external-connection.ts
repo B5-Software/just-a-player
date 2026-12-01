@@ -2,6 +2,7 @@ import { externalSystemMedia } from '@jap/engine'
 import type { ExternalAction, ExternalPlayerState } from '../shared/external-player'
 import type { Event } from '../shared/protocol/Event'
 import { rasterCover } from './external-cover'
+import { MacExternalPlayer } from './external-macos'
 import { ExternalPlayer } from './external-player'
 
 const EMPTY: ExternalPlayerState = {
@@ -11,7 +12,7 @@ const EMPTY: ExternalPlayerState = {
 const WAITING = '等待网易云发布系统媒体会话。请在客户端开始播放。'
 
 export class ExternalConnection {
-  private readonly client: ExternalPlayer
+  private readonly client: ExternalPlayer | MacExternalPlayer
   private media: ExternalPlayerState | null = null
   private timer: ReturnType<typeof setTimeout> | null = null
   private generation = 0
@@ -25,9 +26,13 @@ export class ExternalConnection {
     private readonly publish: (state: ExternalPlayerState) => void,
     readCover: ConstructorParameters<typeof ExternalPlayer>[3]
   ) {
-    this.client = new ExternalPlayer(engine, dllPath, state => {
-      if (!this.media) this.publish(state)
-    }, readCover)
+    this.client = process.platform === 'darwin'
+      ? new MacExternalPlayer(engine, dllPath, state => {
+          if (!this.media) this.publish(state)
+        })
+      : new ExternalPlayer(engine, dllPath, state => {
+          if (!this.media) this.publish(state)
+        }, readCover)
   }
 
   get connected(): boolean { return this.client.connected }

@@ -5,7 +5,7 @@ import { IPC } from '../shared/ipc'
 import type { Surface, SystemMediaState, WallpaperState, WallpaperLayout } from '../shared/desktop'
 import { desktopLayout } from '../shared/desktop-layout'
 import { getSettings, updateSettings } from './settings'
-import { icon } from './desktop-icon'
+import { icon, trayIcon } from './desktop-icon'
 import { getLightingAccent } from './lighting'
 import { tMain } from './i18n'
 
@@ -26,6 +26,15 @@ let wallLive = false,
   pointerTimer: NodeJS.Timeout | null = null
 let lastVisual: unknown = null
 const ready = new Map<number, () => void>()
+function wallpaperBounds(): Rectangle {
+  const displays = screen.getAllDisplays()
+  if (!displays.length) return { x: 0, y: 0, width: 1280, height: 720 }
+  const left = Math.min(...displays.map((d) => d.bounds.x)),
+    top = Math.min(...displays.map((d) => d.bounds.y)),
+    right = Math.max(...displays.map((d) => d.bounds.x + d.bounds.width)),
+    bottom = Math.max(...displays.map((d) => d.bounds.y + d.bounds.height))
+  return { x: left, y: top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) }
+}
 function wallpaperLayout(): WallpaperLayout {
   const primaryId = screen.getPrimaryDisplay().id
   return desktopLayout(
@@ -34,7 +43,9 @@ function wallpaperLayout(): WallpaperLayout {
       .sort((a, b) => Number(b.id === primaryId) - Number(a.id === primaryId))
       .map((display) => ({
         id: display.id,
-        ...screen.dipToScreenRect(null, display.bounds)
+        ...(process.platform === 'win32'
+          ? screen.dipToScreenRect(null, display.bounds)
+          : display.bounds)
       }))
   )
 }
@@ -101,11 +112,17 @@ function ensureWallpaper(): Promise<BrowserWindow> {
   if (wallPromise) return wallPromise
   if (wallpaper && !wallpaper.isDestroyed()) return Promise.resolve(wallpaper)
   wallPromise = new Promise<BrowserWindow>((resolve, reject) => {
-    const display = screen.getDisplayMatching(primary!.getBounds())
+    const initialBounds =
+      process.platform === 'darwin'
+        ? wallpaperBounds()
+        : screen.getDisplayMatching(primary!.getBounds()).bounds
     const win = (wallpaper = new BrowserWindow({
-      ...display.bounds,
+      ...initialBounds,
       frame: false,
       thickFrame: false,
+      hasShadow: false,
+      roundedCorners: false,
+      enableLargerThanScreen: process.platform === 'darwin',
       show: false,
       focusable: false,
       skipTaskbar: true,
@@ -124,10 +141,14 @@ function ensureWallpaper(): Promise<BrowserWindow> {
     win.setIgnoreMouseEvents(true)
     win.once('ready-to-show', () => {
       try {
-        // Native fitting spans all monitors in physical pixels. OS fullscreen
-        // would constrain the wallpaper back to whichever monitor owns the HWND.
+        // Native fitting spans all monitors in physical pixels on Windows and sets
+        // kCGDesktopWindowLevel + 1 behind desktop icons on macOS.
         nativeDesktop.setDesktopWallpaper(win.getNativeWindowHandle(), true)
         win.showInactive()
+        if (process.platform === 'darwin') {
+          win.setBounds(wallpaperBounds())
+          nativeDesktop.refreshDesktopWallpaper(win.getNativeWindowHandle())
+        }
         if (lastVisual) win.webContents.send(IPC.visualSync, lastVisual)
         resolve(win)
       } catch (error) {
@@ -393,7 +414,7 @@ export function installDesktop(
   primary = win
   target = onTarget
   loadSurface = loader
-  tray = new Tray(icon())
+  tray = new Tray(trayIcon())
   tray.setToolTip('Just A Player')
   if (process.env['JAP_E2E'])
     (globalThis as Record<string, unknown>).__japOpenTrayMenu = (): void => {
@@ -422,6 +443,7 @@ export function installDesktop(
   const fit = (): void => {
     if (wallpaper) {
       try {
+        if (process.platform === 'darwin') wallpaper.setBounds(wallpaperBounds())
         nativeDesktop.refreshDesktopWallpaper(wallpaper.getNativeWindowHandle())
         void refresh()
       } catch {

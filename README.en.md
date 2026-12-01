@@ -46,7 +46,7 @@ No 3D scenes are loaded. With all meters off, visualization analysis is disabled
 
 ### Music on your desktop
 
-Mini player collapses the main window into a compact artwork-and-controls view. Windows wallpaper mode fills the desktop with lyrics and visuals, including multiple monitors, pointer tracking, date and time.
+Mini player collapses the main window into a compact artwork-and-controls view. Windows and macOS wallpaper mode fills the desktop with lyrics and visuals, including multiple monitors, pointer tracking, date and time.
 
 When the main window appears, wallpaper transitions to a blurred still frame and suspends drawing. Animation returns in mini player or background mode. Hidden or minimized surfaces stop rendering.
 
@@ -86,6 +86,8 @@ On Windows, open **External player · NetEase Cloud Music** in either interface 
 Switching desktop interfaces retains the host and connection. An independently launched Rust player starts the headless client adapter only when needed.
 
 The verified client is **NetEase Cloud Music 3.1.41 x64 / CEF 91 / FFmpeg 58**. New versions and other clients require individual adaptation. Software-level lossless FLAC sample consistency has been compared; DAC bit-perfect playback still depends on exclusive output, format negotiation, disabled DSP and 100% app volume. Forwarding AAC / MP3 cannot restore information lost during compression. Live takeover does not provide full-file source analysis or offline video export.
+
+**macOS 14.2+ NetEase integration:** Because NetEase on macOS runs under App Sandbox and Hardened Runtime, both the full and native lightweight macOS builds use the public **CoreAudio Process Tap** API to capture `com.netease.163music` Float32 PCM directly into the Rust engine (driving 3D visuals, meters, EQ and your chosen DAC, muting NetEase's direct output while tapped and automatically restoring it on disconnect/exit), paired with macOS Accessibility menu controls for playback, skip, repeat/shuffle, like, volume and desktop lyrics. Because audio is captured post-CoreAudio client rendering, this path is not labeled bit-perfect.
 
 Developer validation: `node apps/desktop/scripts/e2e-external-player.mjs --live-client`, after building the engine, virtual output module and interface. It operates the current client track, uses null Rust output and checks routing, artwork, transport, seeking, reset and device restoration. Use a test track.
 

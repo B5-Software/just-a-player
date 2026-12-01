@@ -15,6 +15,8 @@ module.exports = async (context) => {
   const tools = join(resources, 'media-tools')
   if (platform === 'win32' && !existsSync(join(resources, 'virtual-output', 'jap_virtual_output.dll')))
     throw new Error('Missing native client black-hole output module')
+  if (platform === 'darwin' && !existsSync(join(resources, 'virtual-output', 'jap_macos_netease_bridge')))
+    throw new Error('Missing macOS CoreAudio Process Tap bridge binary')
   if (platform === 'win32' && !existsSync(join(resources, 'app.asar.unpacked', 'node_modules', 'frida', 'build', 'frida_binding.node')))
     throw new Error('Missing unpacked native client connection binding')
   const { statSync } = require('node:fs')

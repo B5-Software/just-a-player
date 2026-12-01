@@ -31,8 +31,9 @@ const engine = {
   pushLive: (pts: number, frames: number, data: Buffer): void => output({ kind: 'audio', pts, frames }, data),
   closeLive: (): void => output({ kind: 'closeLive' }),
 }
+const defaultBridge = process.platform === 'darwin' ? 'jap_macos_netease_bridge' : 'jap_virtual_output.dll'
 const adapter = new ExternalConnection(engine,
-  process.env['JAP_VIRTUAL_OUTPUT_PATH'] || join(dirname(process.execPath), 'resources', 'virtual-output', 'jap_virtual_output.dll'),
+  process.env['JAP_VIRTUAL_OUTPUT_PATH'] || join(dirname(process.execPath), 'resources', 'virtual-output', defaultBridge),
   state => {
     const { cover, ...rest } = state
     output({ kind: 'externalState', state: { ...rest, ...(cover === undefined ? {} : { cover: cover ? { mime: cover.mime } : null }), lyricsText: state.snapshot ? externalLyrics(state.snapshot) : null } }, cover?.data)

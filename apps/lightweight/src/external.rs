@@ -25,6 +25,7 @@ pub struct Client {
     updates: Updates,
     connected: Arc<AtomicBool>,
     routing: Arc<AtomicBool>,
+    macos_tap: Arc<AtomicBool>,
     position: AtomicU64,
 }
 impl Client {
@@ -46,6 +47,7 @@ impl Client {
             updates: Arc::new(Mutex::new(Vec::new())),
             connected: Arc::new(AtomicBool::new(false)),
             routing: Arc::new(AtomicBool::new(false)),
+            macos_tap: Arc::new(AtomicBool::new(false)),
             position: AtomicU64::new(0),
         }
     }
@@ -102,6 +104,7 @@ impl Client {
         let updates = self.updates.clone();
         let routing = self.routing.clone();
         let connected = self.connected.clone();
+        let macos_tap = self.macos_tap.clone();
         std::thread::Builder::new().name("jap-client-audio".into()).spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut live: Option<LiveInput> = None;
@@ -137,6 +140,7 @@ impl Client {
                             let phase = value["state"]["phase"].as_str().unwrap_or("");
                             routing.store(phase == "routing" || (phase == "ready" && value["state"]["snapshot"]["devices"]["currentDevice"]["name"] == "Just A Player HiFi Bridge (Black Hole)"), Ordering::Release);
                             connected.store(value["state"]["source"] != "system-media" && matches!(phase, "ready" | "routing" | "connecting"), Ordering::Release);
+                            macos_tap.store(value["state"]["source"] == "macos-tap", Ordering::Release);
                             let mut queue = updates.lock().unwrap();
                             // Coalesce position/device snapshots, but retain image deltas.
                             if data.is_empty() { queue.retain(|(v, d)| !d.is_empty() || v["kind"] != "externalState") }
@@ -195,16 +199,23 @@ impl Connection for Client {
         if !self.routing.load(Ordering::Acquire) {
             return false;
         }
+        let is_macos = self.macos_tap.load(Ordering::Acquire);
         let (action, position) = match command {
             Command::Pause | Command::Stop => ("pause", None),
             Command::Resume => ("resume", None),
-            Command::Seek { position_ms } => ("seek", Some(*position_ms)),
+            Command::Seek { position_ms } if !is_macos => ("seek", Some(*position_ms)),
+            Command::Seek { .. } => return true,
+            Command::ResetBuffer if is_macos => ("resetStream", None),
             Command::ResetBuffer => ("seek", Some(self.position.load(Ordering::Acquire))),
             Command::SetOutput { .. } => {
                 let position = self.position.load(Ordering::Acquire);
                 self.engine.send(Command::Stop);
                 self.engine.send(command.clone());
-                let _ = self.request("seek", Some(position), false);
+                let _ = if is_macos {
+                    self.request("resetStream", None, false)
+                } else {
+                    self.request("seek", Some(position), false)
+                };
                 return true;
             }
             Command::QueueNext { .. } => return true,

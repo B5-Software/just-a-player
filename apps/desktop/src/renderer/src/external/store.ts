@@ -10,7 +10,7 @@ export const useExternal = create<ExternalPlayerState>(() => ({ phase: 'disconne
 let lastPath = '', lastLyrics = '', lastCover: Uint8Array | null = null
 engine.onExternal(state => {
   const wasRouting = useExternal.getState().phase === 'routing'
-  useExternal.setState({ ...state, source: state.source, controls: state.controls })
+  useExternal.setState({ ...state, source: state.source, controls: state.controls, macos: state.macos })
   if (wasRouting && (state.phase === 'disconnected' || state.phase === 'error') && usePlayer.getState().track?.path.startsWith('external://'))
     usePlayer.setState({ track: null, signalPath: null, state: 'stopped', position: { ms: 0, at: performance.now() } })
   const s = state.snapshot

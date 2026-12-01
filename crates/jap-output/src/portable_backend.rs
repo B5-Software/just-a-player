@@ -73,6 +73,13 @@ pub(crate) fn list_devices(api: OutputApi) -> Result<Vec<DeviceInfo>> {
 pub(crate) fn probe_exclusive(id: Option<&str>) -> Result<Vec<StreamConfig>> {
     let api = OutputApi::platform_exclusive();
     let device = choose(api, id)?;
+    #[cfg(target_os = "macos")]
+    if let Ok(uid) = device.id()
+        && let Ok(physical) = crate::coreaudio_guard::probe_physical_formats(uid.id())
+        && !physical.is_empty()
+    {
+        return Ok(physical);
+    }
     let mut formats = Vec::new();
     for range in device.supported_output_configs().map_err(err)? {
         let format = match range.sample_format() {
@@ -161,6 +168,22 @@ pub(crate) fn open(
         let Some(format) = raw_format(candidate.format) else {
             continue;
         };
+        #[cfg(target_os = "macos")]
+        if let Some(guard) = hog.as_ref() {
+            // cpal's supported_output_configs() only reports the virtual AUHAL format (F32).
+            // In Hog Exclusive mode, negotiate directly against the device's physical stream formats.
+            if guard.set_physical_format(candidate).is_err() {
+                continue;
+            }
+        } else if !ranges.iter().any(|r| {
+            r.channels() == candidate.channels
+                && r.sample_format() == format
+                && r.min_sample_rate() <= candidate.sample_rate
+                && r.max_sample_rate() >= candidate.sample_rate
+        }) {
+            continue;
+        }
+        #[cfg(not(target_os = "macos"))]
         if !ranges.iter().any(|r| {
             r.channels() == candidate.channels
                 && r.sample_format() == format

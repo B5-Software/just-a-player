@@ -2,7 +2,14 @@ use crate::desktop::UserEvent;
 use anyhow::Result;
 use winit::event_loop::EventLoopProxy;
 pub fn icon() -> (Vec<u8>, u32, u32) {
-    (jap_light::branding::rgba(32), 32, 32)
+    #[cfg(target_os = "macos")]
+    {
+        (jap_light::branding::macos_tray_rgba(36), 36, 36)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (jap_light::branding::rgba(32), 32, 32)
+    }
 }
 #[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
@@ -31,11 +38,13 @@ impl Tray {
             _ => {}
         }));
         let (rgba, w, h) = icon();
-        let icon = tray_icon::TrayIconBuilder::new()
+        let builder = tray_icon::TrayIconBuilder::new()
             .with_icon(tray_icon::Icon::from_rgba(rgba, w, h)?)
             .with_tooltip("Just A Player")
-            .with_menu_on_left_click(false)
-            .build()?;
+            .with_menu_on_left_click(false);
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_as_template(true);
+        let icon = builder.build()?;
         Ok(Self { _icon: icon })
     }
 }

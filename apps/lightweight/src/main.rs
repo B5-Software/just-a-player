@@ -5,7 +5,7 @@
 
 #[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
 mod desktop;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod external;
 #[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
 mod media;

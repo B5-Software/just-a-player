@@ -59,9 +59,10 @@ import {
 const isDev = !app.isPackaged
 // electron-vite's dev server exits with the Electron process that launched Native mode.
 const devRendererUrl = isDev && !returningToFull ? process.env['ELECTRON_RENDERER_URL'] : undefined
+const virtualOutputBinary = process.platform === 'darwin' ? 'jap_macos_netease_bridge' : 'jap_virtual_output.dll'
 process.env['JAP_VIRTUAL_OUTPUT_PATH'] ||= isDev
-  ? join(__dirname, '../../build/virtual-output/jap_virtual_output.dll')
-  : join(process.resourcesPath, 'virtual-output/jap_virtual_output.dll')
+  ? join(__dirname, '../../build/virtual-output', virtualOutputBinary)
+  : join(process.resourcesPath, 'virtual-output', virtualOutputBinary)
 const isE2E = Boolean(process.env['JAP_E2E'])
 // 端到端测试用独立数据目录，不碰用户的设置，也不与正在运行的实例抢单例锁
 if (isE2E)

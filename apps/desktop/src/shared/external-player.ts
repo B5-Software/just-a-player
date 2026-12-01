@@ -31,9 +31,19 @@ export interface ExternalSnapshot {
   devices: { currentDevice: ExternalDevice; totalDevices: { type: string; devices: ExternalDevice[] }[] } | null
   deviceError: string | null
 }
+export interface MacExternalInfo {
+  pid: number
+  sampleRate: number
+  channels: number
+  accessibility: boolean
+  muteOriginal: boolean
+  audioActive: boolean
+  liked?: boolean
+}
 export interface ExternalPlayerState {
-  source?: 'system-media'
+  source?: 'system-media' | 'macos-tap'
   controls?: { play: boolean; pause: boolean; next: boolean; previous: boolean }
+  macos?: MacExternalInfo
   lyricsText?: string | null
   phase: 'disconnected' | 'connecting' | 'ready' | 'routing' | 'error'
   message: string
@@ -49,4 +59,28 @@ export function externalPosition(snapshot: ExternalSnapshot | null | undefined):
     return snapshot.positionMs
   return undefined
 }
-export type ExternalAction = 'connect' | 'connectSystem' | 'disconnect' | 'route' | 'pause' | 'resume' | 'next' | 'previous' | 'seek' | 'status' | 'playIndex' | 'repeatOff' | 'repeatAll' | 'repeatOne' | 'shuffleOn' | 'shuffleOff'
+export type ExternalAction =
+  | 'connect'
+  | 'connectSystem'
+  | 'disconnect'
+  | 'route'
+  | 'unroute'
+  | 'muteOriginalOn'
+  | 'muteOriginalOff'
+  | 'pause'
+  | 'resume'
+  | 'next'
+  | 'previous'
+  | 'seek'
+  | 'status'
+  | 'playIndex'
+  | 'repeatOff'
+  | 'repeatAll'
+  | 'repeatOne'
+  | 'shuffleOn'
+  | 'shuffleOff'
+  | 'like'
+  | 'volumeUp'
+  | 'volumeDown'
+  | 'toggleLyrics'
+  | 'resetStream'

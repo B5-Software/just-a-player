@@ -19,7 +19,7 @@ pub fn candidate_formats(
     } else {
         // 有损编码没有固有位深，解码结果按 24 位整数送出最贴合 DAC
         match src.effective_bits() {
-            ..=16 if src.bits.is_some() => &[I16, I24In32, I24Packed, I32],
+            ..=16 if src.bits.is_some() => &[I16, I24In32, I24Packed, I32, F32],
             ..=24 => &[I24In32, I24Packed, I32, F32, I16],
             _ => &[I32, F32, I24In32, I24Packed, I16],
         }

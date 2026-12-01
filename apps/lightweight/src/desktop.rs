@@ -729,7 +729,7 @@ pub fn run() -> Result<()> {
     if let Some(shared) = player.engine.shared() {
         player.external_connection = Some(Arc::new(crate::shared::SharedConnection(shared)));
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let resources = args.resources.clone().or_else(|| {
             std::env::current_exe()
@@ -739,17 +739,24 @@ pub fn run() -> Result<()> {
                 .map(PathBuf::from)
         });
         if let Some(resources) = resources {
-            let executable = args
-                .return_app
-                .clone()
-                .or_else(|| resources.parent().map(|p| p.join("Just A Player.exe")));
+            #[cfg(windows)]
+            let (default_exe, bridge_rel) = (
+                resources.parent().map(|p| p.join("Just A Player.exe")),
+                "virtual-output/jap_virtual_output.dll",
+            );
+            #[cfg(target_os = "macos")]
+            let (default_exe, bridge_rel) = (
+                resources.parent().map(|p| p.join("MacOS/Just A Player")),
+                "virtual-output/jap_macos_netease_bridge",
+            );
+            let executable = args.return_app.clone().or(default_exe);
             let service = args
                 .return_entry
                 .as_ref()
                 .and_then(|p| p.parent())
                 .map(|p| p.join("external-service.js"))
                 .unwrap_or_else(|| resources.join("app.asar/out/main/external-service.js"));
-            let dll = resources.join("virtual-output/jap_virtual_output.dll");
+            let dll = resources.join(bridge_rel);
             if let Some(executable) = executable.filter(|p| p.is_file())
                 && dll.is_file()
                 && player.engine.shared().is_none()

@@ -169,14 +169,14 @@ export function SettingsPanel(): React.JSX.Element {
         <SettingRow
           title="桌面壁纸"
           hint={
-            window.jap.platform === 'win32'
+            window.jap.platform === 'win32' || window.jap.platform === 'darwin'
               ? '开启后自动铺满桌面。主界面显示时保留静态模糊截图并暂停壁纸绘制；小窗或后台时壁纸继续动态播放。'
-              : '桌面壁纸目前仅支持 Windows；此平台可使用全屏可视化。'
+              : '桌面壁纸目前支持 Windows 与 macOS；此平台可使用全屏可视化。'
           }
         >
           <Toggle
             label="桌面壁纸"
-            disabled={window.jap.platform !== 'win32'}
+            disabled={window.jap.platform !== 'win32' && window.jap.platform !== 'darwin'}
             checked={wallpaper}
             onChange={(wallpaperEnabled) => update({ wallpaperEnabled })}
           />
@@ -184,7 +184,7 @@ export function SettingsPanel(): React.JSX.Element {
         <SettingRow title="壁纸鼠标跟随" hint="让 3D 视效跟随系统鼠标；不拦截桌面图标的点击。">
           <Toggle
             label="壁纸鼠标跟随"
-            disabled={window.jap.platform !== 'win32'}
+            disabled={window.jap.platform !== 'win32' && window.jap.platform !== 'darwin'}
             checked={follow}
             onChange={(wallpaperMouseFollow) => update({ wallpaperMouseFollow })}
           />
@@ -211,7 +211,11 @@ export function SettingsPanel(): React.JSX.Element {
           ui(<SettingRow key={key} title={label}>
             <Toggle
               label={label}
-              disabled={key.startsWith('wallpaper') && window.jap.platform !== 'win32'}
+              disabled={
+                key.startsWith('wallpaper') &&
+                window.jap.platform !== 'win32' &&
+                window.jap.platform !== 'darwin'
+              }
               checked={checked}
               onChange={(value) => update({ [key]: value })}
             />

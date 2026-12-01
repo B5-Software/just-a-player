@@ -51,9 +51,10 @@ const engine = new Engine((json: string) => {
   if (REPLAYABLE.includes(event.type)) latest[event.type] = event
   post({ kind: 'event', event })
 })
+const defaultBridge = process.platform === 'darwin' ? 'jap_macos_netease_bridge' : 'jap_virtual_output.dll'
 external = new ExternalConnection(
   engine,
-  process.env['JAP_VIRTUAL_OUTPUT_PATH'] || join(process.resourcesPath, 'virtual-output', 'jap_virtual_output.dll'),
+  process.env['JAP_VIRTUAL_OUTPUT_PATH'] || join(process.resourcesPath, 'virtual-output', defaultBridge),
   (state) => post({ kind: 'externalState', state: { ...state, lyricsText: state.snapshot ? externalLyrics(state.snapshot) : null } }),
   readCover
 )
@@ -131,6 +132,16 @@ function onPortMessage(message: RendererToHost, reply: { postMessage(message: Ho
         if (command.type === 'queueNext' && external.ownsTransport) return
         if (external.ownsTransport && (command.type === 'resetBuffer' || command.type === 'setOutput')) {
           const state = external.snapshot()
+          if (state.source === 'macos-tap') {
+            if (command.type === 'setOutput') {
+              engine.send(JSON.stringify({ type: 'stop' }))
+              engine.send(JSON.stringify(command))
+            }
+            void external.action('resetStream').then(() => {
+              if (command.type === 'resetBuffer') post({ kind: 'event', event: { type: 'bufferReset', automatic: false } })
+            }).catch(error => post({ kind: 'event', event: { type: 'error', message: String(error) } }))
+            return
+          }
           const enginePosition = latest.trackChanged?.type === 'trackChanged' &&
             latest.trackChanged.track.path === state.path &&
             latest.position?.type === 'position' ? latest.position.positionMs : undefined

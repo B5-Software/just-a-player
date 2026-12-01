@@ -1108,8 +1108,10 @@ fn dialog(ctx: &egui::Context, p: &mut Player) {
                             if button(ui, p, "eq", "DSP / EQ") {
                                 p.dialog = "eq".into();
                             }
-                            if p.platform=="win32" && button(ui,p,"external-player",tr("连接网易云音乐")) {
-                                p.dialog="external".into();
+                            if matches!(p.platform.as_str(), "win32" | "darwin")
+                                && button(ui, p, "external-player", tr("连接网易云音乐"))
+                            {
+                                p.dialog = "external".into();
                             }
                             if button(ui, p, "quality", tr("音源质量分析")) {
                                 p.dialog = "quality".into();
@@ -1139,6 +1141,45 @@ fn dialog(ctx: &egui::Context, p: &mut Player) {
                             let connected=matches!(phase.as_str(),"ready"|"routing");
                             let system = p.external_state["source"] == "system-media";
                             let available = phase != "connecting" && p.external_connection.is_some();
+                            if p.platform == "darwin" {
+                                ui.label(RichText::new(tr("CoreAudio 进程音频直采")).color(palette.accent_text).strong());
+                                ui.label(tr("使用 macOS CoreAudio Process Tap 直接捕获网易云音频流并交给本播放器 Rust 引擎（驱动 3D 视效、专业仪表、EQ 与目标 DAC）。"));
+                                ui.add_enabled_ui(available, |ui| {
+                                    if switch(ui, p, "external-connect", tr("连接网易云音乐"), connected) {
+                                        p.external_request(if connected { "disconnect" } else { "connect" });
+                                    }
+                                });
+                                if connected {
+                                    let muted = p.external_state["macos"]["muteOriginal"].as_bool().unwrap_or(true);
+                                    if switch(ui, p, "external-mute-original", tr("静音网易云原输出"), muted) {
+                                        p.external_request(if muted { "muteOriginalOff" } else { "muteOriginalOn" });
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if button(ui, p, "ext-prev", tr("上一首")) { p.external_request("previous"); }
+                                        let playing = p.external_state["snapshot"]["state"] == "playing";
+                                        if button(ui, p, "ext-play", tr(if playing { "暂停" } else { "播放" })) {
+                                            p.external_request(if playing { "pause" } else { "resume" });
+                                        }
+                                        if button(ui, p, "ext-next", tr("下一首")) { p.external_request("next"); }
+                                        if button(ui, p, "ext-like", tr("喜欢歌曲")) { p.external_request("like"); }
+                                        if button(ui, p, "ext-lyrics", tr("桌面歌词")) { p.external_request("toggleLyrics"); }
+                                        if phase == "routing" {
+                                            if button(ui, p, "ext-reset", tr("重置流")) { p.external_request("resetStream"); }
+                                            if button(ui, p, "ext-unroute", tr("暂停接管")) { p.external_request("unroute"); }
+                                        } else if button(ui, p, "ext-route", tr("开始接管音频")) {
+                                            p.external_request("route");
+                                        }
+                                    });
+                                    let packets = p.external_state["audioPackets"].as_u64().unwrap_or(0);
+                                    let bytes = p.external_state["nullBytes"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    let rate = p.external_state["macos"]["sampleRate"].as_u64().unwrap_or(48000);
+                                    ui.label(tr_text(format!("{} Hz · Float32    音频包 {packets}    {:.1} MiB", rate, bytes as f64 / 1048576.)));
+                                }
+                                if p.external_connection.is_none() { ui.label(tr("需要安装包中的连接组件；开发时请从完整版进入原生模式。")); }
+                                if let Some(message) = p.external_state["message"].as_str().filter(|text| !text.is_empty()) {
+                                    ui.label(RichText::new(tr(message)).size(12.).color(palette.accent_text));
+                                }
+                            } else {
                             ui.add_enabled_ui(available && (!connected || system), |ui| {
                                 if switch(ui, p, "external-system", "系统媒体同步", system) {
                                     p.external_request(if system { "disconnect" } else { "connectSystem" });
@@ -1166,6 +1207,7 @@ fn dialog(ctx: &egui::Context, p: &mut Player) {
                                 let bytes=p.external_state["nullBytes"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
                                 ui.label(tr_text(format!("音频包 {packets}    黑洞 {:.1} MiB",bytes as f64/1048576.)));
                                 ui.label(RichText::new(tr("仅连接时启动无界面适配进程；界面绘制、DSP、解码和硬件输出仍由 Rust 执行。")).size(12.).color(palette.muted));
+                            }
                             }
                         }
                         "output" => {

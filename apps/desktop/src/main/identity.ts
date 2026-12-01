@@ -1,10 +1,20 @@
-import { app, shell, type BrowserWindow } from 'electron'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { app, nativeImage, shell, type BrowserWindow } from 'electron'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { icon } from './desktop-icon'
 const APP_ID = 'B5Software.JustAPlayer'
 export function registerIdentity(win: BrowserWindow): void {
+  if (process.platform === 'darwin') {
+    if (!app.isPackaged) {
+      const icns = join(__dirname, '../../build/icon.icns')
+      if (existsSync(icns)) {
+        const dock = nativeImage.createFromPath(icns)
+        if (!dock.isEmpty()) app.dock?.setIcon(dock)
+      }
+    }
+    return
+  }
   win.setIcon(icon())
   if (process.platform !== 'win32') return
   const dir = join(app.getPath('userData'), 'identity')

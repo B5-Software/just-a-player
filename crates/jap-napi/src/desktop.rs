@@ -211,13 +211,145 @@ mod win {
         Ok(())
     }
 }
+#[cfg(target_os = "macos")]
+mod mac {
+    use napi::bindgen_prelude::Buffer;
+    use std::ffi::{c_char, c_void};
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy)]
+    struct SavedWindow {
+        window: usize,
+        level: isize,
+        collection_behavior: usize,
+    }
+
+    static SAVED: Mutex<Option<SavedWindow>> = Mutex::new(None);
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowLevelForKey(key: i32) -> i32;
+    }
+
+    fn sel(name: &[u8]) -> *const c_void {
+        // SAFETY: callers pass NUL-terminated ASCII selector names.
+        unsafe { sel_registerName(name.as_ptr().cast()) }
+    }
+
+    unsafe fn ns_window_from_handle(handle: &Buffer) -> napi::Result<*mut c_void> {
+        let bytes: [u8; 8] = handle
+            .as_ref()
+            .try_into()
+            .map_err(|_| napi::Error::from_reason("无效 NSView 句柄"))?;
+        let view = usize::from_le_bytes(bytes) as *mut c_void;
+        if view.is_null() {
+            return Err(napi::Error::from_reason("窗口视图为空"));
+        }
+        // SAFETY: Electron's getNativeWindowHandle() returns the content NSView* on macOS.
+        let msg_get_window: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let window = unsafe { msg_get_window(view, sel(b"window\0")) };
+        if window.is_null() {
+            return Err(napi::Error::from_reason("未找到关联的 NSWindow"));
+        }
+        Ok(window)
+    }
+
+    unsafe fn apply_wallpaper_style(window: *mut c_void) {
+        // kCGDesktopWindowLevelKey = 2; +1 sits above the static macOS wallpaper and below Finder desktop icons.
+        let level = unsafe { CGWindowLevelForKey(2) as isize + 1 };
+        // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6) | FullScreenNone (1<<8)
+        let behavior: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+        // SAFETY: typed objc_msgSend calls on a valid main-thread NSWindow*.
+        unsafe {
+            let set_level: unsafe extern "C" fn(*mut c_void, *const c_void, isize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let set_behavior: unsafe extern "C" fn(*mut c_void, *const c_void, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let set_bool: unsafe extern "C" fn(*mut c_void, *const c_void, bool) =
+                std::mem::transmute(objc_msgSend as *const ());
+            let order_back: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            set_level(window, sel(b"setLevel:\0"), level);
+            set_behavior(window, sel(b"setCollectionBehavior:\0"), behavior);
+            set_bool(window, sel(b"setHasShadow:\0"), false);
+            set_bool(window, sel(b"setIgnoresMouseEvents:\0"), true);
+            order_back(window, sel(b"orderBack:\0"), std::ptr::null_mut());
+        }
+    }
+
+    pub fn set(handle: Buffer, enabled: bool) -> napi::Result<()> {
+        let mut saved = SAVED
+            .lock()
+            .map_err(|_| napi::Error::from_reason("桌面状态不可用"))?;
+        // SAFETY: Electron invokes this N-API call on the Cocoa main thread with a live BrowserWindow handle.
+        let window = unsafe { ns_window_from_handle(&handle)? };
+        if !enabled {
+            if let Some(prev) = *saved
+                && prev.window == window as usize
+            {
+                unsafe {
+                    let set_level: unsafe extern "C" fn(*mut c_void, *const c_void, isize) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    let set_behavior: unsafe extern "C" fn(*mut c_void, *const c_void, usize) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    set_level(window, sel(b"setLevel:\0"), prev.level);
+                    set_behavior(
+                        window,
+                        sel(b"setCollectionBehavior:\0"),
+                        prev.collection_behavior,
+                    );
+                }
+                *saved = None;
+            }
+            return Ok(());
+        }
+        if saved.is_none() {
+            let (level, behavior) = unsafe {
+                let get_level: unsafe extern "C" fn(*mut c_void, *const c_void) -> isize =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let get_behavior: unsafe extern "C" fn(*mut c_void, *const c_void) -> usize =
+                    std::mem::transmute(objc_msgSend as *const ());
+                (
+                    get_level(window, sel(b"level\0")),
+                    get_behavior(window, sel(b"collectionBehavior\0")),
+                )
+            };
+            *saved = Some(SavedWindow {
+                window: window as usize,
+                level,
+                collection_behavior: behavior,
+            });
+        }
+        unsafe { apply_wallpaper_style(window) };
+        Ok(())
+    }
+
+    pub fn refresh(handle: Buffer) -> napi::Result<()> {
+        // SAFETY: re-applies desktop window level and ordering after display configuration changes.
+        let window = unsafe { ns_window_from_handle(&handle)? };
+        unsafe { apply_wallpaper_style(window) };
+        Ok(())
+    }
+}
+
 #[napi]
 pub fn refresh_desktop_wallpaper(handle: Buffer) -> napi::Result<()> {
     #[cfg(windows)]
     {
         win::refresh(handle)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::refresh(handle)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = handle;
         Err(napi::Error::from_reason("此平台不支持桌面壁纸模式"))
@@ -229,7 +361,11 @@ pub fn set_desktop_wallpaper(handle: Buffer, enabled: bool) -> napi::Result<()> 
     {
         win::set(handle, enabled)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        mac::set(handle, enabled)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (handle, enabled);
         Err(napi::Error::from_reason("此平台不支持桌面壁纸模式"))

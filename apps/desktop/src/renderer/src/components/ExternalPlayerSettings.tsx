@@ -1,10 +1,23 @@
 import { ui, useLocale } from '../i18n'
 import { useEffect, useId, useRef, useState } from 'react'
 import { SectionTitle, SettingRow, Toggle } from '../ui/controls'
-import { useExternal } from '../external/store'
+import { useExternal, setExternalMode } from '../external/store'
 import { engine } from '../engine/client'
 import { usePlayer } from '../engine/store'
-import { MusicNotes, Pause, Play, SkipBack, SkipForward } from '../icons'
+import {
+  ArrowCounterClockwise,
+  MusicNotes,
+  Pause,
+  Play,
+  Quotes,
+  Repeat,
+  RepeatOnce,
+  Shuffle,
+  SkipBack,
+  SkipForward,
+  SpeakerHigh,
+  Waveform,
+} from '../icons'
 import { formatTime } from '../lib/format'
 import type { ExternalAction } from '@shared/external-player'
 import { externalPosition } from '@shared/external-player'
@@ -24,7 +37,8 @@ export function ExternalPlayerSettings(): React.JSX.Element | null {
     image.current.src = url
     return () => URL.revokeObjectURL(url)
   }, [artwork])
-  if (window.jap.platform !== 'win32') return null
+  const platform = window.jap.platform
+  if (platform !== 'win32' && platform !== 'darwin') return null
   const connected = state.phase === 'ready' || state.phase === 'routing'
   const run = async (action: ExternalAction): Promise<void> => {
     setBusy(true)
@@ -32,6 +46,105 @@ export function ExternalPlayerSettings(): React.JSX.Element | null {
     catch (error) { usePlayer.setState({ error: String(error) }) }
     finally { setBusy(false) }
   }
+
+  if (platform === 'darwin') {
+    const mac = state.macos
+    const snap = state.snapshot
+    const playing = snap?.state === 'playing'
+    const PlayPause = playing ? Pause : Play
+    const control = 'grid size-9 place-items-center rounded-xl bg-hover text-fg hover:bg-accent/15 disabled:opacity-40'
+    const chip = 'inline-flex items-center gap-1.5 rounded-xl bg-hover px-3 py-1.5 text-xs text-fg hover:bg-accent/15 disabled:opacity-40'
+    const mode = snap?.mode ?? 'all'
+    const RepeatIcon = mode === 'one' ? RepeatOnce : Repeat
+    const nextRepeat = mode === 'off' ? 'all' : mode === 'all' ? 'one' : 'off'
+    const rateLabel = mac
+      ? `${(mac.sampleRate / 1000).toFixed(mac.sampleRate % 1000 === 0 ? 0 : 1)} kHz · 32-bit Float · ${mac.channels}ch`
+      : '等待音频流'
+    const canControl = connected && (mac?.accessibility ?? false)
+    return (
+      ui(<section className="flex flex-col gap-4 rounded-2xl border border-line bg-hover/40 p-4">
+        <SectionTitle>外部播放器 · 网易云音乐</SectionTitle>
+        <SettingRow
+          title="CoreAudio 进程音频直采"
+          hint="使用 macOS CoreAudio Process Tap 直接捕获网易云音频流并交给本播放器 Rust 引擎（驱动 3D 视效、专业仪表、EQ 与目标 DAC）。"
+        >
+          <Toggle
+            label="连接网易云音乐"
+            checked={connected || state.phase === 'connecting'}
+            disabled={busy}
+            onChange={on => { void run(on ? 'connect' : 'disconnect') }}
+          />
+        </SettingRow>
+        {connected && (
+          <>
+            <SettingRow
+              title="静音网易云原输出"
+              hint="开启后仅由 Just A Player 发声，断开连接或退出时由 CoreAudio 自动恢复网易云输出。"
+            >
+              <Toggle
+                label="静音网易云原输出"
+                checked={mac?.muteOriginal ?? true}
+                disabled={busy}
+                onChange={on => { void run(on ? 'muteOriginalOn' : 'muteOriginalOff') }}
+              />
+            </SettingRow>
+            <div className="grid grid-cols-2 gap-3 rounded-xl bg-panel/60 p-3 text-xs">
+              <div>
+                <span className="text-fg-muted">实时流格式</span>
+                <p className="mt-1 font-mono">{rateLabel}</p>
+              </div>
+              <div>
+                <span className="text-fg-muted">信号状态</span>
+                <p className="mt-1 inline-flex items-center gap-1.5">
+                  <Waveform size={14} />
+                  {state.phase === 'routing'
+                    ? (mac?.audioActive ? '正在接收音频' : '已接管 · 静音待机')
+                    : '已连接 · 未开启采集'}
+                </p>
+              </div>
+              <div>
+                <span className="text-fg-muted">接收音频包</span>
+                <p className="mt-1 font-mono">{state.audioPackets.toLocaleString()}</p>
+              </div>
+              <div>
+                <span className="text-fg-muted">已捕获 PCM</span>
+                <p className="mt-1 font-mono">{(Number(state.nullBytes) / 1048576).toFixed(1)} MiB</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={control} aria-label="上一首" disabled={busy || !canControl} onClick={() => { void run('previous') }}><SkipBack size={17} /></button>
+              <button type="button" className={control} aria-label={playing ? '暂停' : '播放'} disabled={busy || !canControl} onClick={() => { void run(playing ? 'pause' : 'resume') }}><PlayPause size={17} /></button>
+              <button type="button" className={control} aria-label="下一首" disabled={busy || !canControl} onClick={() => { void run('next') }}><SkipForward size={17} /></button>
+              <button type="button" className={control} aria-label="切换循环模式" disabled={busy || !canControl} onClick={() => setExternalMode(nextRepeat)}><RepeatIcon size={17} /></button>
+              <button type="button" className={control} aria-label="随机播放" disabled={busy || !canControl} onClick={() => setExternalMode(mode === 'shuffle' ? 'all' : 'shuffle')}><Shuffle size={17} /></button>
+              <button type="button" className={chip} disabled={busy || !canControl} onClick={() => { void run('like') }}>喜欢歌曲</button>
+              <button type="button" className={chip} disabled={busy || !canControl} onClick={() => { void run('volumeDown') }}><SpeakerHigh size={14} /> -</button>
+              <button type="button" className={chip} disabled={busy || !canControl} onClick={() => { void run('volumeUp') }}><SpeakerHigh size={14} /> +</button>
+              <button type="button" className={chip} disabled={busy || !canControl} onClick={() => { void run('toggleLyrics') }}><Quotes size={14} /> 桌面歌词</button>
+              {state.phase === 'routing' ? (
+                <>
+                  <button type="button" className={chip} disabled={busy} onClick={() => { void run('resetStream') }}><ArrowCounterClockwise size={14} /> 重置流</button>
+                  <button type="button" className={chip} disabled={busy} onClick={() => { void run('unroute') }}>暂停接管</button>
+                </>
+              ) : (
+                <button type="button" className="rounded-xl bg-accent px-3 py-1.5 text-xs text-on-accent disabled:opacity-50" disabled={busy} onClick={() => { void run('route') }}>开始接管音频</button>
+              )}
+            </div>
+            {mac && !mac.accessibility && (
+              <p className="text-[11px] leading-relaxed text-fg-muted">
+                如需通过本界面控制网易云的播放/切歌/喜欢/歌词，请在 macOS“系统设置 → 隐私与安全性 → 辅助功能”中授权 Just A Player。
+              </p>
+            )}
+            <p className="text-[11px] leading-relaxed text-fg-muted">
+              macOS 网易云客户端受系统沙盒与 Hardened Runtime 保护；本模式通过公开的 CoreAudio Process Tap 获取进程 PCM 流，属于数字直采而非解码前原始 FLAC 拦截（非 bit-perfect）。
+            </p>
+          </>
+        )}
+        {state.message && <p role="status" className="text-xs leading-relaxed text-accent-text">{state.message}</p>}
+      </section>)
+    )
+  }
+
   const media = system ? state.snapshot : null
   const playing = media?.state === 'playing'
   const PlayPause = playing ? Pause : Play

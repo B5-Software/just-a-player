@@ -18,7 +18,7 @@ npmRebuild: false
 afterPack: scripts/verify-media-package.cjs
 extraMetadata:
   name: just-a-player
-  version: 0.1.9
+  version: 0.1.10
 # scripts/package.mjs supplies the resource list for each MIDI variant.
 # Keep it in one place: Electron Builder concatenates inherited resource arrays.
 publish:
@@ -52,6 +52,8 @@ mac:
   artifactName: Just-A-Player-${version}-mac-${arch}.${ext}
   extendInfo:
     NSHighResolutionCapable: true
+    NSAudioCaptureUsageDescription: Just A Player uses CoreAudio Process Taps to capture audio from external players such as NetEase Cloud Music and route it to your chosen audio output and visualizers.
+    NSAppleEventsUsageDescription: Just A Player uses macOS accessibility and automation to control playback in external players such as NetEase Cloud Music.
 linux:
   fileAssociations:
     - ext: ncm

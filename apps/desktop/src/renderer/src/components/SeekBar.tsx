@@ -10,6 +10,7 @@ export function SeekBar({ compact = false }: { compact?: boolean }): React.JSX.E
   const duration = usePlayer((s) => s.track?.durationMs ?? null)
   const hasTrack = usePlayer((s) => s.track !== null)
   const radio = usePlayer((s) => !!s.track && !!radioUrl(s.track.path))
+  const macLive = usePlayer((s) => !!s.track && s.track.path.startsWith('external://netease/macos'))
   const live = useLivePosition(duration, compact)
   const [preview, setPreview] = useState<number | null>(null)
   const enabled = hasTrack && duration !== null && duration > 0
@@ -17,6 +18,12 @@ export function SeekBar({ compact = false }: { compact?: boolean }): React.JSX.E
     return (
       ui(<div className="flex items-center gap-2 rounded-full bg-accent/10 px-3 py-1.5 text-xs text-accent-text">
         <span className="size-1.5 rounded-full bg-accent" aria-hidden /> 在线电台 · 直播流
+      </div>)
+    )
+  if (macLive)
+    return (
+      ui(<div className="flex items-center gap-2 rounded-full bg-accent/10 px-3 py-1.5 text-xs text-accent-text">
+        <span className="size-1.5 rounded-full bg-accent" aria-hidden /> 网易云音乐 · CoreAudio 实时流
       </div>)
     )
   return (

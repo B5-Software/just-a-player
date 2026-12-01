@@ -50,7 +50,7 @@ Android 与鸿蒙预览。轻量界面不使用 WebView；桌面切换后退出 
 
 ### 音乐可以留在桌面
 
-选择悬浮播放，主窗口直接收起为小窗，封面与播放控制仍在手边。Windows 桌面壁纸可全屏展示歌词与视效，支持多显示器、鼠标跟随、日期与时间。
+选择悬浮播放，主窗口直接收起为小窗，封面与播放控制仍在手边。Windows 与 macOS 桌面壁纸可全屏展示歌词与视效，支持多显示器、鼠标跟随、日期与时间。
 
 主窗口显示时，壁纸渐变为保留画面的静态模糊背景；小窗或后台播放时恢复动态。可视化场景只由当前活动的舞台渲染，隐藏或最小化的窗口暂停绘制。
 
@@ -89,6 +89,8 @@ Windows 完整版和 Rust 原生模式设置中的 **外部播放器 · 网易�
 从完整版切入原生模式时，共享后台音频宿主与网易云连接，界面不使用 WebView。独立启动 Rust 程序时，客户端适配进程仅按需启动。音频传递队列有内存上限，窗口绘制和音频处理仍由 Rust 执行。
 
 当前验证的客户端为网易云音乐 **3.1.41 x64 / CEF 91 / FFmpeg 58**。此功能按需加载进程适配器；其他播放器和客户端新版仍需分别适配。无损 FLAC 的软件样本一致性已做比对；实际 DAC 的 bit-perfect 仍取决于独占输出、格式协商、关闭 DSP 及应用音量 100%。AAC / MP3 的原生解码转发不会恢复有损压缩丢失的信息。实时接管的歌曲不提供基于完整文件的音源评分或离线视频导出。
+
+**macOS 14.2+ 网易云接入**：受 macOS 沙盒与 Hardened Runtime 保护，macOS 完整版与原生轻量版使用公开的 **CoreAudio Process Tap** 直接捕获 `com.netease.163music` 进程的 32-bit Float PCM 音频流交由 Rust 引擎处理（驱动 3D 视效、专业仪表、EQ 与目标 DAC 输出，默认自动静音原客户端并在断开/退出时自动恢复），并配合系统辅助功能后台控制播放/暂停、切歌、循环/随机、喜欢歌曲、音量与桌面歌词。由于音频经由 CoreAudio 客户端输出，该路径不标记为 bit-perfect。
 
 开发验证可运行 `node apps/desktop/scripts/e2e-external-player.mjs --live-client`：需要先构建引擎、虚拟输出模块和桌面前端，并在网易云中选中带封面的测试曲目。脚本通过终端 API 检查连接、路由、封面、元数据、暂停恢复、跳转、重置与设备还原，Rust 使用空输出，不向 DAC 发声；它会操作客户端当前的播放，请使用测试曲目。
 
@@ -144,7 +146,7 @@ MIDI 是演奏指令，实际音色取决于音色库与合成器，并不携带
 
 Android 0.1.6：[无内置音色库 APK](https://github.com/B5-Software/just-a-player/releases/download/v0.1.6/Just-A-Player-0.1.6-Android-universal-without-midi.apk) · [含 HQ 音色库 APK](https://github.com/B5-Software/just-a-player/releases/download/v0.1.6/Just-A-Player-0.1.6-Android-universal-with-midi.apk)。两者包名和签名相同，可相互覆盖升级；此前的 `.debug` 调试包独立安装。
 
-发布页附有 `SHA256SUMS.txt`。社区构建暂未使用商业代码签名证书或 Apple 公证。桌面壁纸与 Windows 系统媒体集成为 Windows 功能；其他平台可使用全屏、小窗、媒体键和原生音频输出。
+发布页附有 `SHA256SUMS.txt`。社区构建暂未使用商业代码签名证书或 Apple 公证。Windows 系统媒体集成为 Windows 功能，桌面壁纸支持 Windows 与 macOS；Linux 可使用全屏、小窗、媒体键和原生音频输出。
 
 **从 v0.1.1 起，六个平台安装包均内置 FFmpeg / ffprobe 9.0.2 及所需运行库。安装后即可播放 APE / DTS、使用视频导出及全部音轨选项，无需另装解码工具、配置 PATH 或联网下载组件。** 播放、后台编码和音轨封装使用安装目录内的固定版本。
 
