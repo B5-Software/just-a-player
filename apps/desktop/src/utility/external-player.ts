@@ -4,7 +4,6 @@ import { existsSync, copyFileSync, mkdirSync, readFileSync, writeFileSync, statS
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Script, Session } from 'frida'
 import type { ExternalAction, ExternalDevice, ExternalPlayerState, ExternalSnapshot } from '../shared/external-player'
 import { externalPosition } from '../shared/external-player'
 import type { TrackInfo } from '../shared/protocol/TrackInfo'
@@ -14,6 +13,22 @@ import { MAX_COVER_BYTES, rasterCover, responseCover } from './external-cover'
 import audioAgent from './external/netease-audio.js?raw'
 import rendererAgent from './external/netease-renderer.js?raw'
 import virtualAgent from './external/virtual-output.js?raw'
+
+type FridaMessage = { type: 'error'; description: string } | { type: 'send'; payload: unknown }
+interface Script {
+  exports: Record<string, ((...args: unknown[]) => unknown) | undefined>
+  message: { connect(handler: (message: FridaMessage, data: Buffer | null) => void): void }
+  load(): Promise<void>
+  unload(): Promise<void>
+}
+interface Session {
+  detached: { connect(handler: () => void): void }
+  createScript(source: string): Promise<Script>
+  detach(): Promise<void>
+}
+interface FridaModule {
+  attach(pid: number): Promise<Session>
+}
 
 interface LiveEngine {
   send(command: string): void
@@ -231,7 +246,10 @@ export class ExternalPlayer {
     this.lastForce = force
     this.update({ ...EMPTY(), phase: 'connecting', message: '正在连接网易云音乐…' })
     try {
-      const frida = await import('frida')
+      // Frida is a Windows-only optionalDependency; keep the specifier opaque to tsc
+      // so typecheck succeeds on non-Windows hosts even when optional install is skipped.
+      const fridaSpecifier: string = 'frida'
+      const frida = (await import(fridaSpecifier)) as FridaModule
       // The client pins its COM implementation until exit. Load a content-named
       // copy so an installer/build can update the application's DLL meanwhile.
       const hash = createHash('sha256').update(readFileSync(this.dllPath)).digest('hex').slice(0, 24)
