@@ -11,8 +11,8 @@ android {
         applicationId 'org.b5_software.justaplayer'
         minSdk 28
         targetSdk 35
-        versionCode 110
-        versionName '0.1.10'
+        versionCode 111
+        versionName '0.1.11'
         ndk { abiFilters(*supportedAbis) }
     }
     signingConfigs {

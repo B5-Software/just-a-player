@@ -66,6 +66,20 @@ unsafe.onAudio({ ...packet, pts: null }, Buffer.alloc(4))
 assert.equal(errors.length, 2)
 assert.equal(unsafe.snapshot().audioPackets, 0)
 
+const device = { name: 'Fixture', type: 'Wasapi', id: 1, deviceId: 'fixture' }
+const restore = new ExternalPlayer(engine, 'unused', () => {})
+restore.renderer = {}
+restore.state = { ...unsafe.state, snapshot: { ...snapshot, devices: { currentDevice: device, totalDevices: [] }, deviceAppliedId: 3, devicesReadId: 4 } }
+let reads = 0
+restore.command = async () => {
+  reads++
+  const currentDevice = reads === 1 ? { ...device, deviceId: 'different-device' } : device
+  restore.state.snapshot = { ...restore.state.snapshot, deviceAppliedId: 5, devicesReadId: 5 + reads, devices: { currentDevice, totalDevices: [] } }
+}
+assert.equal(await restore.waitForDevice(5, device, 1200), true)
+assert.equal(reads, 2, 'neither a stale reading nor a different device with the same name may confirm restoration')
+console.log('Live routing rejects unverified FLAC, skips seeks on unavailable progress and requires fresh exact device readback.')
+
 const sync = new ExternalPlayer(engine, 'unused', () => {})
 const syncAttempts = []
 const syncFailures = []
@@ -109,3 +123,87 @@ try {
   Date.now = realNow
 }
 console.log('Live routing pauses sync for a frozen source and stops after one unconfirmed seek.')
+
+function pausedRouting() {
+  const transport = [], commands = [], streams = []
+  const player = new ExternalPlayer({
+    send: json => commands.push(JSON.parse(json).type),
+    closeLive() {},
+    openLive: json => streams.push(JSON.parse(json)),
+    pushLive() {}
+  }, 'unused', () => {})
+  player.renderer = {}
+  player.audio = {}
+  player.state = { ...unsafe.state, snapshot }
+  player.lastNativeState = 'playing'
+  player.command = async (action, extra) => { transport.push([action, extra?.positionMs]) }
+  player.rpc = async () => {}
+  return { player, transport, commands, streams }
+}
+
+const localPause = pausedRouting()
+await localPause.player.action('pause')
+localPause.player.onSnapshot({ ...snapshot, state: 'paused', positionMs: 0 })
+assert.equal(localPause.player.snapshot().snapshot.positionMs, 40000)
+const localCommand = localPause.player.command
+localPause.player.command = async (action, extra) => {
+  await localCommand(action, extra)
+  if (action === 'resume') localPause.player.onSnapshot({ ...snapshot, positionMs: 0 })
+}
+await localPause.player.action('resume')
+assert.deepEqual(localPause.transport, [
+  ['pause', undefined], ['resume', undefined], ['seek', 40000]
+], 'a transient zero from the paused source must not restart playback')
+assert.equal(localPause.commands.filter(action => action === 'stop').length, 1, 'resume only resets the decoder once')
+localPause.player.onAudio({ ...packet, pts: '0' }, Buffer.from([0]))
+assert.equal(localPause.streams.length, 0, 'the packet from the beginning cannot reset the live timeline')
+localPause.player.onAudio({ ...packet, pts: '7675904' }, Buffer.from([1]))
+assert.equal(localPause.streams.length, 1)
+assert.equal(localPause.streams[0].startFrame + localPause.streams[0].trimStartFrames, 7680000)
+
+const clientPause = pausedRouting()
+clientPause.player.onSnapshot({ ...snapshot, state: 'paused', positionMs: 0 })
+clientPause.player.onSnapshot({ ...snapshot, state: 'stopped', positionMs: 0 })
+clientPause.player.onSnapshot({ ...snapshot, positionMs: 0 })
+await clientPause.player.resumeCapture
+assert.deepEqual(clientPause.transport, [['seek', 40000]], 'client-side pause/resume uses the same checkpoint')
+
+const changedWhilePaused = pausedRouting()
+await changedWhilePaused.player.action('pause')
+changedWhilePaused.player.onSnapshot({ ...snapshot, state: 'paused', track: { ...snapshot.track, id: 'other' }, positionMs: 0 })
+await changedWhilePaused.player.action('resume')
+assert.equal(changedWhilePaused.transport.at(-1)[1], 0, 'a different track cannot inherit the paused position')
+
+const repeat = pausedRouting()
+repeat.player.onSnapshot({ ...snapshot, positionMs: 59000, state: 'stopped' })
+repeat.player.onSnapshot({ ...snapshot, positionMs: 5 })
+repeat.player.onAudio({ ...packet, pts: '0' }, Buffer.from([0]))
+assert.equal(repeat.streams[0].startFrame, 0, 'a real natural repeat starts at the beginning')
+assert.deepEqual(repeat.transport, [])
+
+const seekWhilePaused = pausedRouting()
+await seekWhilePaused.player.action('pause')
+await seekWhilePaused.player.action('seek', 0)
+seekWhilePaused.player.onSnapshot({ ...snapshot, state: 'paused', positionMs: 40000 })
+await seekWhilePaused.player.action('resume')
+assert.equal(seekWhilePaused.transport.at(-1)[1], 0, 'an explicit seek to zero must override the paused checkpoint')
+
+const interruptedResume = pausedRouting()
+await interruptedResume.player.action('pause')
+interruptedResume.player.onSnapshot({ ...snapshot, state: 'paused', positionMs: 40000 })
+const enabling = Promise.withResolvers()
+const enabled = Promise.withResolvers()
+interruptedResume.player.rpc = async (_script, method, enable) => {
+  if (method === 'enable' && enable) {
+    enabling.resolve()
+    await enabled.promise
+  }
+}
+const resume = interruptedResume.player.action('resume')
+await enabling.promise
+await interruptedResume.player.action('pause')
+enabled.resolve()
+await resume
+assert.equal(interruptedResume.player.capturePaused, true)
+assert.equal(interruptedResume.transport.filter(([action]) => action === 'seek').length, 0, 'a cancelled resume cannot seek after a newer pause')
+console.log('Live routing preserves the pause checkpoint and respects explicit seeks.')

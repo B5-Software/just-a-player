@@ -7,4 +7,4 @@ allowBuilds:
   electron-winstaller: false
 minimumReleaseAgeExclude:
   - electron@44.9.0
-  - frida@17.25.1
+  - frida@17.32.1

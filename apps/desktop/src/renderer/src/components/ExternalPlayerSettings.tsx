@@ -151,7 +151,7 @@ export function ExternalPlayerSettings(): React.JSX.Element | null {
   const control = 'grid size-9 place-items-center rounded-xl bg-hover text-fg hover:bg-accent/15 disabled:opacity-40'
   const routeHint = state.snapshot?.deviceError
     ? '暂时无法读取客户端输出设备。'
-    : !state.snapshot?.devices
+    : !state.snapshot?.devices || state.snapshot.devicesReadId === 0
       ? '正在等待客户端返回输出设备列表。'
       : externalPosition(state.snapshot) === undefined
         ? '客户端播放进度暂不可用，请稍后重试'

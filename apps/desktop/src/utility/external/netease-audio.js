@@ -14,7 +14,12 @@ const optInt = util ? new NativeFunction(util.getExportByName('av_opt_get_int'),
 const optQ = util ? new NativeFunction(util.getExportByName('av_opt_get_q'), 'int', ['pointer', 'pointer', 'int', 'pointer']) : null;
 function option(ctx, name) { if (!optInt) return 0; const p = Memory.alloc(8); return optInt(ctx, Memory.allocUtf8String(name), 0, p) >= 0 ? p.readS64().toNumber() : 0; }
 const contexts = new Map(), packets = new Map(), hooks = [];
-let serial = 0, count = 0, enabled = false, lastUnsupported = '';
+let serial = 0, count = 0, captured = 0, enabled = false, lastUnsupported = '';
+function rejectAudio(message) {
+    enabled = false;
+    packets.clear();
+    send({ event: 'error', message });
+}
 function parameters(ctx) {
     const key = ctx.toString();
     if (contexts.has(key)) return contexts.get(key);
@@ -34,18 +39,25 @@ function parameters(ctx) {
 }
 hooks.push(Interceptor.attach(codec.getExportByName('avcodec_send_packet'), {
     onEnter(args) {
+        captured++;
         this.entry = null;
         if (!enabled || args[1].isNull()) return;
         const info = parameters(args[0]); if (!info || !info.encoded) return;
         const packet = args[1], n = packet.add(32).readS32(), data = packet.add(24).readPointer();
         if (n < 4 || n > 2 * 1024 * 1024 || data.isNull() || data.readU8() !== 255 || (data.add(1).readU8() & 254) !== 248) return;
-        const pts = packet.add(8).readS64().toString();
-        this.entry = { key: args[0].toString() + ':' + pts, info, pts, data: data.readByteArray(n) };
+        const rawPts = packet.add(8).readS64(), rawDts = packet.add(16).readS64();
+        const pts = rawPts.toString() === '-9223372036854775808' ? rawDts : rawPts;
+        if (pts.toString() === '-9223372036854775808') {
+            rejectAudio('原始 FLAC 包缺少可验证的时间戳，已停止接管');
+            return;
+        }
+        this.entry = { key: args[0].toString() + ':' + pts.toString(), info, pts: pts.toString(), data: data.readByteArray(n) };
     },
     onLeave(result) {
         if (!this.entry || result.toInt32() < 0) return;
         // FFmpeg receives only a bounded number of in-flight FLAC packets.
-        if (packets.size >= 64) { enabled = false; packets.clear(); send({ event: 'error', message: '原生解码器在途包超过预算，已停止路由' }); return; }
+        if (!enabled) return;
+        if (packets.size >= 64) { rejectAudio('原生解码器在途包超过预算，已停止路由'); return; }
         packets.set(this.entry.key, this.entry);
     }
 }));
@@ -53,15 +65,22 @@ hooks.push(Interceptor.attach(codec.getExportByName('avcodec_receive_frame'), {
     onEnter(args) { this.ctx = args[0].toString(); this.frame = args[1]; },
     onLeave(result) {
         if (!enabled || result.toInt32() !== 0) return;
-        const f = this.frame, pts = f.add(136).readS64().toString(), key = this.ctx + ':' + pts;
+        const f = this.frame, rawPts = f.add(136).readS64(), pts = rawPts.toString();
+        const ptsValid = pts !== '-9223372036854775808';
+        const key = this.ctx + ':' + pts;
         const packet = packets.get(key); if (packet) packets.delete(key);
         const frames = f.add(112).readS32(); if (frames < 1 || frames > 65536) return;
+        const info = contexts.get(this.ctx);
         if (!packet) {
-            const info = contexts.get(this.ctx); if (!info) return;
             // Frames left in flight across flush/enable belong to the old
             // packet generation. Do not turn an unmatched FLAC frame into a
             // second PCM stream that replaces the just-sought source.
-            if (info.encoded) return;
+            if (!info) return;
+            if (info.codec === 'flac') {
+                if (!info.encoded || [...packets.keys()].some(k => k.startsWith(this.ctx + ':')))
+                    rejectAudio('无法确认原始 FLAC 包与解码帧对应，已停止接管');
+                return;
+            }
             const fmt = f.add(116).readS32(), formats = {0:['i16',1,false,false],1:['i16',2,false,false],2:['i32',4,false,false],3:['f32',4,false,true],4:['f64',8,false,true],5:['i16',1,true,false],6:['i16',2,true,false],7:['i32',4,true,false],8:['f32',4,true,true],9:['f64',8,true,true],...(force?{10:['f64',8,false,true],11:['f64',8,true,true]}:{})};
             const spec = formats[fmt];
             if (!spec) { if (lastUnsupported !== String(fmt)) { lastUnsupported = String(fmt); send({ event: 'error', message: '当前原生 PCM 样本排布尚不支持：' + fmt }); } return; }
@@ -84,14 +103,17 @@ hooks.push(Interceptor.attach(codec.getExportByName('avcodec_receive_frame'), {
                 data=output.buffer;
             }
             let clock = null;
-            if (info.numerator > 0 && info.denominator > 0) clock = (BigInt(pts) * BigInt(info.numerator) * BigInt(info.sampleRate) / BigInt(info.denominator)).toString();
-            if (clock === null && info.codec === 'flac') clock = pts;
+            if (ptsValid && info.numerator > 0 && info.denominator > 0)
+                clock = (BigInt(pts) * BigInt(info.numerator) * BigInt(info.sampleRate) / BigInt(info.denominator)).toString();
+            if (ptsValid && clock === null && info.codec === 'flac') clock = pts;
             count++;
-            send({ event: 'audio', ...info, encoding: 'pcm', pcmFormat, planar, float, converted, pts: clock, rawPts: pts, frames }, data);
+            const payload = { event: 'audio', ...info, encoding: 'pcm', pcmFormat, planar, float, converted, pts: clock, frames };
+            if (ptsValid) payload.rawPts = pts;
+            send(payload, data);
             return;
         }
         count++;
-        send({ event: 'audio', ...packet.info, encoding: 'flac', float: false, pts, frames }, packet.data);
+        send({ event: 'audio', ...packet.info, encoding: 'flac', float: false, pts: packet.pts, frames }, packet.data);
     }
 }));
 for (const fn of ['avcodec_flush_buffers', 'avcodec_open2']) {
@@ -109,7 +131,7 @@ hooks.push(Interceptor.attach(codec.getExportByName('avcodec_free_context'), {
 }));
 rpc.exports = {
     enable(value) { enabled = !!value; if (!enabled) packets.clear(); },
-    snapshot() { return { packets: count, contexts: contexts.size, enabled }; },
+    snapshot() { return { packets: count, captured, contexts: contexts.size, enabled }; },
     stop() { enabled = false; packets.clear(); for (const h of hooks) h.detach(); }
 };
 send({ event: 'audioReady', codec: 'flac', path: 'encodedBeforeDsp' });

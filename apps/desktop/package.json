@@ -1,6 +1,6 @@
 {
   "name": "desktop",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "author": {
     "name": "B5-Software",
@@ -84,6 +84,6 @@
     "zustand": "^5.0.15"
   },
   "optionalDependencies": {
-    "frida": "17.25.1"
+    "frida": "17.32.1"
   }
 }

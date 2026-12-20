@@ -12,9 +12,63 @@ let busy = false, last = 0, stopped = false, stopRequested = false, sequence = 0
 function release(p) { if (!p.isNull()) new NativeFunction(p.add(16).readPointer(), 'int', ['pointer'])(p); }
 function string(s) { const data = Memory.allocUtf16String(s), p = Memory.alloc(24); p.writePointer(data); p.add(8).writeU64(s.length); p.add(16).writePointer(ptr(0)); return { p, data }; }
 
+// Resolve the player APIs from already cached webpack exports. It never runs a
+// module factory, so a renamed module cannot execute arbitrary client code.
+// Known module numbers are fast paths; the API-shape search keeps the adapter
+// working when NetEase ships a new web app without changing CEF/FFmpeg.
+// BEGIN resolvePlayerModules
+function resolvePlayerModules(require) {
+    const cache = require && require.c;
+    function isTool(value) {
+        return !!value && typeof value.getStore === 'function' && typeof value.getDispatch === 'function';
+    }
+    function isAudio(value) {
+        return !!value && typeof value.getOutputDevices === 'function' && typeof value.setOutputDevice === 'function';
+    }
+    function isProgress(value) {
+        if (!value || typeof value.getValue !== 'function' || typeof value.subscribe !== 'function') return false;
+        try { return Number.isFinite(Number(value.getValue())); } catch { return false; }
+    }
+    function cachedValues() {
+        const out = [];
+        if (!cache) return out;
+        for (const id of Object.keys(cache)) {
+            try {
+                const exports = cache[id] && cache[id].exports;
+                if (!exports || (typeof exports !== 'object' && typeof exports !== 'function')) continue;
+                for (const key of Object.keys(exports)) {
+                    try { out.push(exports[key]); } catch {}
+                }
+            } catch {}
+        }
+        return out;
+    }
+    const exactTool = cache && cache['8'] && cache['8'].exports && cache['8'].exports.a;
+    const legacyProgress = cache && cache['109'] && cache['109'].exports && cache['109'].exports.b;
+    const currentProgress = cache && cache['117'] && cache['117'].exports && cache['117'].exports.f;
+    const exactAudio = cache && cache['4'] && cache['4'].exports && cache['4'].exports.AudioPlayer;
+    let cached = null;
+    const fallback = () => cached || (cached = cachedValues());
+    const tool = isTool(exactTool) ? exactTool : fallback().find(isTool) || null;
+    const progress = isProgress(legacyProgress) ? legacyProgress :
+        isProgress(currentProgress) ? currentProgress : fallback().find(isProgress) || null;
+    const audio = isAudio(exactAudio) ? exactAudio : fallback().find(isAudio) || null;
+    return {
+        tool, progress, audio,
+        sources: {
+            tool: tool === exactTool && tool ? "require.c['8'].exports.a" : tool ? 'cached-exports' : '',
+            progress: progress === legacyProgress && progress ? "require.c['109'].exports.b" :
+                progress === currentProgress && progress ? "require.c['117'].exports.f" :
+                progress ? 'cached-exports' : '',
+            audio: audio === exactAudio && audio ? "require.c['4'].exports.AudioPlayer" : audio ? 'cached-exports' : ''
+        }
+    };
+}
+// END resolvePlayerModules
+
 // Runs only on CEF's renderer thread, inside its current V8 context. Only the
 // known player, progress, lyrics and device fields are copied out of the client.
-function collect(commands, finish, forceMode) {
+function collect(commands, finish) {
     if (location.pathname !== '/pub/app.html') return { found: false };
     const key = '__JAP_EXTERNAL_PLAYER_BRIDGE__';
     if (!window[key]) {
@@ -24,18 +78,23 @@ function collect(commands, finish, forceMode) {
         if (!require) throw new Error('客户端模块运行时不可用');
         delete require.m[id]; delete require.c[id];
         const at = chunks.findIndex(c => c && c[0] && c[0].includes(id)); if (at >= 0) chunks.splice(at, 1);
-        let tool = require.c['8']?.exports?.a, progress = require.c['109']?.exports?.b, audio = require.c['4']?.exports?.AudioPlayer;
-        if(forceMode) {
-            // Cached exports only: never execute arbitrary modules to find an
-            // adapter. Module numbering may change without changing its API.
-            const exports=Object.values(require.c).flatMap(m=>Object.values(m?.exports||{}));
-            tool=typeof tool?.getStore==='function'&&typeof tool?.getDispatch==='function'?tool:exports.find(e=>typeof e?.getStore==='function'&&typeof e?.getDispatch==='function');
-            audio=typeof audio?.getOutputDevices==='function'?audio:exports.find(e=>typeof e?.getOutputDevices==='function'&&typeof e?.setOutputDevice==='function');
-        }
-        if (!tool || typeof tool.getStore !== 'function' || typeof progress?.getValue !== 'function' || !audio) throw new Error('客户端播放器接口不匹配');
-        Object.defineProperty(window, key, { configurable: true, value: { tool, progress, audio, lyricId: '', devices: null, deviceError: null } });
+        const modules = resolvePlayerModules(require);
+        if (!modules.tool) throw new Error('客户端播放器状态接口不匹配');
+        if (!modules.progress) throw new Error('客户端播放进度接口不匹配');
+        if (!modules.audio) throw new Error('客户端音频设备接口不匹配');
+        Object.defineProperty(window, key, { configurable: true, value: {
+            tool: modules.tool, progress: modules.progress, audio: modules.audio,
+            modules: modules.sources, lyricId: '', devices: null, devicesPending: null,
+            devicesRequestedAt: 0, devicesReadId: 0, deviceChangePending: 0,
+            deviceAppliedId: 0, deviceOperation: null, deviceError: null
+        } });
     }
     const bridge = window[key], acks = [], dispatch = bridge.tool.getDispatch();
+    function cancelDeviceRead() {
+        if (!bridge.devicesPending) return;
+        clearTimeout(bridge.devicesPending.timer);
+        bridge.devicesPending = null;
+    }
     let state = bridge.tool.getStore();
     for (const c of commands) {
         const p = state.playing;
@@ -53,8 +112,52 @@ function collect(commands, finish, forceMode) {
             const playingMode = {repeatOff:'playOrder',repeatAll:'playCycle',repeatOne:'playOneCycle',shuffleOn:'playRandom',shuffleOff:'playCycle'}[action];
             dispatch({type:'playing/switchPlayingMode',payload:{playingMode,triggerScene:'miniBar',HeartBeatFlage:false}});
         }
-        else if (action === 'devices') bridge.audio.getOutputDevices().then(v => { bridge.devices = v; }, e => { bridge.deviceError = String(e); });
-        else if (action === 'device') bridge.audio.setOutputDevice({ type: c.device.type, device: { id: c.device.id, name: c.device.name, deviceId: c.device.deviceId } }).catch(e => { bridge.deviceError = String(e); });
+        else if (action === 'devices') {
+            const now = Date.now(), lastRequest = Number(bridge.devicesRequestedAt) || 0;
+            if (!bridge.deviceChangePending && !bridge.devicesPending && (c.force || now - lastRequest > 5000)) {
+                bridge.devicesRequestedAt = now;
+                const request = {};
+                bridge.devicesPending = request;
+                const finishRead = (devices, error) => {
+                    if (bridge.devicesPending !== request) return;
+                    cancelDeviceRead();
+                    bridge.deviceError = error;
+                    bridge.devicesReadId = devices ? c.id : 0;
+                    if (devices) bridge.devices = devices;
+                    bridge.devicesRequestedAt = error ? Date.now() : 0;
+                };
+                request.timer = setTimeout(() => finishRead(null, '设备枚举超时'), 2500);
+                Promise.resolve().then(() => bridge.audio.getOutputDevices()).then(
+                    devices => {
+                        if (devices?.currentDevice && Array.isArray(devices.totalDevices)) finishRead(devices, null);
+                        else finishRead(null, '设备枚举结果无效');
+                    },
+                    error => finishRead(null, String(error))
+                );
+            }
+        }
+        else if (action === 'device') {
+            cancelDeviceRead();
+            bridge.devicesReadId = 0;
+            bridge.deviceChangePending = c.id;
+            bridge.deviceAppliedId = 0;
+            bridge.deviceError = null;
+            bridge.deviceOperation = Promise.resolve(bridge.deviceOperation).then(async () => {
+                if (bridge.deviceChangePending !== c.id) return;
+                try {
+                    const { id, name, deviceId, type } = c.device;
+                    await bridge.audio.setOutputDevice({ type, device: { id, name, deviceId } });
+                    if (bridge.deviceChangePending === c.id) bridge.deviceAppliedId = c.id;
+                } catch (error) {
+                    if (bridge.deviceChangePending === c.id) bridge.deviceError = String(error);
+                } finally {
+                    if (bridge.deviceChangePending === c.id) {
+                        bridge.deviceChangePending = 0;
+                        bridge.devicesRequestedAt = 0;
+                    }
+                }
+            });
+        }
         else throw new Error('未知播放器控制指令');
         acks.push(c.id);
     }
@@ -80,9 +183,9 @@ function collect(commands, finish, forceMode) {
             const ms = Math.round(Number(value) * 1000);
             if (Number.isSafeInteger(ms) && ms >= 0) positionMs = ms;
         }
-    } catch { /* A transition can temporarily leave progress unavailable. */ }
+    } catch { /* The progress source may be unavailable during a track change. */ }
     const snapshot = {
-        found: true, acks, track: { id, title: String(p.resourceName || ''), artist: (p.resourceArtists || []).map(x => x.name).join(' / '), album: String(track.album?.name || track.al?.name || ''), durationMs: Math.round((Number(p.resourceDuration) || 0) * 1000), coverUrl, localPath },
+        found: true, acks, modules: bridge.modules, track: { id, title: String(p.resourceName || ''), artist: (p.resourceArtists || []).map(x => x.name).join(' / '), album: String(track.album?.name || track.al?.name || ''), durationMs: Math.round((Number(p.resourceDuration) || 0) * 1000), coverUrl, localPath },
         state: p.playingState === 2 ? 'playing' : p.playingState === 1 ? 'paused' : 'stopped', positionMs: positionMs ?? 0, positionValid: positionMs !== null, speed: Number(p.playingSpeed) || 1,
         mode: {playOrder:'off',playCycle:'all',playOneCycle:'one',playRandom:'shuffle',playFm:'fm',playAi:'ai'}[p.playingMode] || 'all',
         queue: queueChanged ? { name: queueName, total: list.length, truncated: list.length > 2000, items: list.slice(0,2000).map(item => {
@@ -90,15 +193,21 @@ function collect(commands, finish, forceMode) {
             return {id:String(item.resourceId||item.trackId||item.id||''),title:String(t.name||t.title||item.text||'').slice(0,160),artist:(t.artists||t.ar||[]).map(a=>a.name).join(' / ').slice(0,96),album:String(t.album?.name||t.al?.name||'').slice(0,96),durationMs:Number(t.duration||t.dt||0)};
         }) } : undefined,
         lyrics: { trackId: String(l.resourceTrackId || ''), type: l.currentUsedLyric, offset: l.offset || 0, lines: l.lyricLines || [], translation: l.tlyricLines || [], romanization: l.romaLyricLines || [], yrc: l.yrcInfo?.yrc || '' },
-        devices: bridge.devices, deviceError: bridge.deviceError
+        devices: bridge.devices, devicesReadId: bridge.devicesReadId,
+        deviceAppliedId: bridge.deviceAppliedId, deviceError: bridge.deviceError
     };
-    if (finish) { delete window[key]; snapshot.cleaned = true; }
+    if (finish) {
+        cancelDeviceRead();
+        bridge.deviceChangePending = 0;
+        delete window[key];
+        snapshot.cleaned = true;
+    }
     return snapshot;
 }
 
 let cachedContext = ptr(0), runner = ptr(0), posted = false, refs = 1;
 const hooks = [], task = Memory.alloc(48), callbacks = [];
-let candidates = [], scannedBytes = 0, discovery = 'waiting';
+let candidates = [], scannedBytes = 0, discovery = 'waiting', retryTimer = null, rescanAttempts = 0, rememberedTried = false;
 // One native CEF reference is cached for this renderer process. It has no JS
 // callbacks and survives detaching the agent, so reconnecting while paused does
 // not require waiting for an unrelated page event. Replaced contexts are freed
@@ -129,6 +238,18 @@ function insideCef(p) { return p.compare(cef.base)>=0 && p.compare(cef.base.add(
 function discoverContexts() {
     if (!cachedContext.isNull() || stopped) return;
     try {
+        candidates = []; scannedBytes = 0;
+        const remembered = rememberedContext();
+        if (!remembered.isNull() && !rememberedTried) {
+            // Try the cached context before paying for a full heap scan. A
+            // failed attempt triggers a normal scan on the next retry.
+            rememberedTried = true;
+            candidates.push(remembered);
+            discovery = 'rememberedContext';
+            schedule();
+            if (!posted) scheduleRescan();
+            return;
+        }
         // Recover the exact C API callback table from this loaded CEF build.
         // The V8-context wrapper has a public 112-byte API, a 32-byte owner
         // header and its native reference counter immediately after the API.
@@ -153,15 +274,15 @@ function discoverContexts() {
             }
             if(validSize&&vtable&&Array.from({length:13},(_,i)=>8+i*8).every(n=>table.has(n)&&insideCef(table.get(n)))) { descriptor={table,vtable};break; }
         }
-        if(!descriptor){discovery='callbackTableUnavailable';return;}
+        if(!descriptor){discovery='callbackTableUnavailable';scheduleRescan();return;}
         const patternMemory=Memory.alloc(112);patternMemory.writeU64(112);
         for(const [offset,address] of descriptor.table)if(offset>=8&&offset<112)patternMemory.add(offset).writePointer(address);
         const pattern=Array.from(new Uint8Array(patternMemory.readByteArray(112)),x=>x.toString(16).padStart(2,'0')).join(' ');
-        const budget=192*1024*1024;
+        const budget=384*1024*1024;
         for(const range of Process.enumerateRanges({protection:'rw-',coalesce:true})) {
-            if(scannedBytes>=budget||candidates.length>=64)break;
+            if(scannedBytes>=budget||candidates.length>=256)break;
             if(range.file||range.size<112)continue;
-            const size=Math.min(range.size,16*1024*1024,budget-scannedBytes);scannedBytes+=size;
+            const size=Math.min(range.size,32*1024*1024,budget-scannedBytes);scannedBytes+=size;
             try { for(const match of Memory.scanSync(range.base,size,pattern)) {
                 const p=match.address;
                 if(p.sub(8).readPointer().equals(p.sub(32)) && p.sub(32).readPointer().equals(descriptor.vtable) && p.add(112).readS32()>0 && p.add(112).readS32()<1000000)candidates.push(p);
@@ -169,7 +290,18 @@ function discoverContexts() {
         }
         discovery='typedCandidates:'+candidates.length;
         schedule();
-    } catch(e) { discovery='unavailable:'+String(e); }
+        if (!posted || !candidates.length) scheduleRescan();
+    } catch(e) { discovery='unavailable:'+String(e); scheduleRescan(); }
+}
+function scheduleRescan() {
+    if (!cachedContext.isNull() || stopped || retryTimer || rescanAttempts >= 6) return;
+    rescanAttempts++;
+    retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!cachedContext.isNull() || stopped) return;
+        if (!posted && !runner.isNull()) { release(runner); runner = ptr(0); }
+        discoverContexts();
+    }, 2000);
 }
 function evaluate(context) {
     let value = ptr(0), exception = ptr(0), text = ptr(0);
@@ -178,7 +310,7 @@ function evaluate(context) {
         if (contextSize !== 112 && (!force || contextSize < 112 || contextSize > 512)) throw new Error('CEF context ABI mismatch');
         if (!new NativeFunction(context.add(48).readPointer(), 'int', ['pointer'])(context)) return false;
         last = Date.now();
-        const commands = pending.splice(0), code = string('JSON.stringify((' + collect.toString() + ')(' + JSON.stringify(commands) + ',' + stopRequested + ',' + force + '))'), url = string('jap-external-player');
+        const commands = pending.splice(0), resolver = resolvePlayerModules.toString(), code = string('JSON.stringify((function(){const resolvePlayerModules=' + resolver + ';return (' + collect.toString() + ')(' + JSON.stringify(commands) + ',' + stopRequested + ');})())'), url = string('jap-external-player');
         const output = Memory.alloc(8), error = Memory.alloc(8); output.writePointer(ptr(0)); error.writePointer(ptr(0));
         const ok = new NativeFunction(context.add(104).readPointer(), 'int', ['pointer', 'pointer', 'pointer', 'int', 'pointer', 'pointer'])(context, code.p, url.p, 1, output, error);
         value = output.readPointer(); exception = error.readPointer();
@@ -206,6 +338,8 @@ function keepContext(context) {
         if(setEnvironment(cacheName,Memory.allocUtf16String(context.toString())))release(remembered);
         else release(context);
     }
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    rescanAttempts = 0; rememberedTried = false;
     release(runner); cachedContext = context; runner = target;
 }
 function releaseContext() {
@@ -247,6 +381,7 @@ task.add(40).writePointer(callback('void', ['pointer'], () => {
         if (entered) new NativeFunction(cachedContext.add(88).readPointer(), 'int', ['pointer'])(cachedContext);
         if (stopped) releaseContext();
         busy = false; posted = false;
+        if (cachedContext.isNull() && !stopped) scheduleRescan();
     }
 }));
 function schedule() {
@@ -283,8 +418,6 @@ for (const name of ['string','int','uint','double','bool','object','array','func
     } }));
 }
 const timer = setInterval(schedule, 200);
-const remembered=rememberedContext();
-if(!remembered.isNull()){candidates.push(remembered);discovery='rememberedContext';schedule();}
 setTimeout(discoverContexts,500);
 rpc.exports = {
     command(value) {
@@ -293,11 +426,13 @@ rpc.exports = {
         if (value.action === 'playIndex' && (!Number.isInteger(value.positionMs) || value.positionMs < 0 || value.positionMs >= 2000)) throw new Error('无效队列位置');
         const id = ++sequence; pending.push({ ...value, id }); schedule(); return id;
     },
-    snapshot() { return { stopped, errors, initialized: !cachedContext.isNull(), posted, taskReferences: refs, discovery, scannedBytes }; },
+    snapshot() { return { stopped, errors, initialized: !cachedContext.isNull(), posted, taskReferences: refs, discovery, scannedBytes, retryPending: !!retryTimer, rescanAttempts }; },
     async stop() {
-        stopRequested = true; schedule(); const end = Date.now() + 4000;
-        while ((!stopped || refs > 1) && Date.now() < end) await new Promise(r => setTimeout(r, 25));
+        stopRequested = true;
         clearInterval(timer);
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        schedule(); const end = Date.now() + 4000;
+        while ((!stopped || refs > 1) && Date.now() < end) await new Promise(r => setTimeout(r, 25));
         if (refs > 1) throw new Error('CEF 控制任务仍在执行，暂未卸下 Hook');
         if(cachedContext.isNull()){release(runner);runner=ptr(0);}
         for (const h of hooks) h.detach(); stopped = true;

@@ -87,7 +87,7 @@ jobs:
       - run: pnpm typecheck
       # Separate native commands so PowerShell reports every failure, not just
       # the final command's exit status. Retain each platform's default shell.
-      - name: External adapter version gates
+      - name: External adapter gates and module resolution
         run: node apps/desktop/scripts/test-external-agents.mjs
       - name: External lyric timing
         run: node apps/desktop/scripts/test-external-lyrics.mjs

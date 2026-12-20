@@ -288,8 +288,8 @@ importers:
         version: 5.0.15(@types/react@19.3.0)(react@19.3.1)
     optionalDependencies:
       frida:
-        specifier: 17.25.1
-        version: 17.25.1
+        specifier: 17.32.1
+        version: 17.32.1
 
   apps/harmony:
     devDependencies:
@@ -1941,8 +1941,8 @@ packages:
       react-dom:
         optional: true
 
-  frida@17.25.1:
-    resolution: {integrity: sha512-Lh0+ymWrhBa9/6g8rJmmEtmmWij13wi1wdHzi4nTkx7fRyZFKYylLY8gXIVae+SFZsMuSaoK5K/Vm3gfVKpTCg==}
+  frida@17.32.1:
+    resolution: {integrity: sha512-Kmt9x1ZgjiajtJKuGNRBg4uhfI5JmtW6jM9Rz+rnmPob0IEOUUdl5w/nRUkOLg2aOS1DZowOEkC0HT0+bDAkjg==}
     engines: {node: '>=16'}
 
   fs-constants@1.0.0:
@@ -4522,7 +4522,7 @@ snapshots:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
 
-  frida@17.25.1:
+  frida@17.32.1:
     dependencies:
       bindings: 1.5.0
       minimatch: 10.2.6

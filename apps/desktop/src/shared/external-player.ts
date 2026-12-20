@@ -7,6 +7,8 @@ export interface ExternalDevice {
 export interface ExternalSnapshot {
   found: boolean
   acks: number[]
+  /** Webpack module sources resolved for this client version. */
+  modules?: { tool: string; progress: string; audio: string }
   track: { id: string; title: string; artist: string; album: string; durationMs: number; coverUrl: string; localPath?: string }
   state: 'playing' | 'paused' | 'stopped'
   positionMs: number
@@ -29,6 +31,8 @@ export interface ExternalSnapshot {
     yrc: string
   }
   devices: { currentDevice: ExternalDevice; totalDevices: { type: string; devices: ExternalDevice[] }[] } | null
+  devicesReadId?: number
+  deviceAppliedId?: number
   deviceError: string | null
 }
 export interface MacExternalInfo {

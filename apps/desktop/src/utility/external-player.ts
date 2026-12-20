@@ -87,7 +87,11 @@ export class ExternalPlayer {
   private coverRetryAt = 0
   private coverAbort: AbortController | null = null
   private lastNativeState = ''
+  private lastRendererError = ''
+  private lastDeviceAt = 0
+  private routePending = false
   private capturePaused = false
+  private pausedPosition: { trackId: string; positionMs: number } | null = null
   private controlSequence = 0
   private lastAck = 0
   private readonly awaiting = new Map<number, { resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
@@ -155,44 +159,43 @@ export class ExternalPlayer {
     if (action === 'connect') { this.recovering = false; await this.connect(force) }
     else if (action === 'disconnect') { this.recovering = false; await this.disconnect() }
     else if (action === 'route') {
-      await this.command('devices')
+      if (this.routePending || this.closing) throw new Error('网易云输出设备正在切换')
+      await this.command('devices', { force: true })
       const findDevice = (): ExternalDevice | undefined => this.state.snapshot?.devices?.totalDevices.flatMap(g => g.devices).find(d => d.name === NULL_NAME && d.type === 'DirectSound')
       const deadline = Date.now() + 4000
       while (!findDevice() && this.connected && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100))
       const device = findDevice()
-      if (!device) throw new Error('网易云尚未枚举到虚拟输出，请稍后重试')
+      if (!device) throw new Error(`网易云尚未枚举到虚拟输出${this.state.snapshot?.deviceError ? `（${this.state.snapshot.deviceError}）` : ''}；请在客户端开始播放后重试`)
+      if (externalPosition(this.state.snapshot) === undefined) throw new Error('客户端播放进度暂不可用，无法安全切换输出')
       await this.stopRust()
-      await this.command('device', { device })
-      const switchedBy = Date.now() + 4000
-      while (this.state.snapshot?.devices?.currentDevice.name !== NULL_NAME && this.connected && Date.now() < switchedBy) {
-        await this.command('devices')
-        await new Promise(resolve => setTimeout(resolve, 100))
+      if (this.routePending || !this.connected) throw new Error('网易云输出设备正在切换或连接已关闭')
+      this.routePending = true
+      try {
+        const id = await this.command('device', { device })
+        if (!await this.waitForDevice(id, device, 4000))
+          throw new Error('尚未读回客户端切换后的输出设备')
+        this.routePending = false
+      } catch (error) {
+        await this.fail(String(error))
+        throw error
       }
-      if (this.state.snapshot?.devices?.currentDevice.name !== NULL_NAME) throw new Error('尚未确认客户端已切换到黑洞设备')
     } else if (action !== 'status') {
       if (!this.connected) throw new Error('外部播放器未连接')
       if (action === 'pause') {
-        this.capturePaused = true
-        this.pendingAudio = []
-        this.engine.send(JSON.stringify({ type: 'pause' }))
+        this.pauseCapture(this.seekTargetMs ?? this.sourcePosition())
         await this.rpc(this.audio, 'enable', false)
+        if (control !== this.controlSequence) return this.state
       }
       if (action === 'resume' && this.capturePaused) {
-        const position = this.sourcePosition()
-        if (position === undefined) {
-          await this.command('resume')
-          return this.state
-        }
-        this.prepareSeek(position)
-        await this.rpc(this.audio, 'enable', true)
-        this.capturePaused = false
         await this.command('resume')
-        if (control === this.controlSequence) await this.action('seek', position)
+        if (control === this.controlSequence) await this.enableCapture()
         return this.state
       }
       if (action === 'seek') {
         if (positionMs === undefined || !Number.isSafeInteger(positionMs) || positionMs < 0)
           throw new Error('没有可用的播放位置')
+        const trackId = this.state.snapshot?.track.id
+        if (this.capturePaused && trackId) this.pausedPosition = { trackId, positionMs }
         this.prepareSeek(positionMs)
       }
       await this.command(action, action === 'seek' || action === 'playIndex' ? { positionMs } : {})
@@ -216,34 +219,81 @@ export class ExternalPlayer {
       this.pendingAudio.push({ packet, data, at })
   }
 
-  private enableCapture(position: number): void {
-    if (this.resumeCapture) return
-    const control = this.controlSequence
-    this.resumeCapture = this.rpc(this.audio, 'enable', true).then(() => {
-      if (this.closing || control !== this.controlSequence || this.sourcePosition() === undefined) return
-      this.capturePaused = false
-      return this.action('seek', position).then(() => {})
-    }).catch(error => { if (!this.closing) this.update({ message: String(error) }) })
-      .finally(() => { this.resumeCapture = null })
+  private pauseCapture(positionMs: number | undefined): void {
+    const trackId = this.state.snapshot?.track.id
+    if (!this.capturePaused && trackId && positionMs !== undefined)
+      this.pausedPosition = { trackId, positionMs }
+    this.capturePaused = true
+    this.pendingAudio = []
+    this.engine.send(JSON.stringify({ type: 'pause' }))
   }
 
-  private async command(action: string, extra: Record<string, unknown> = {}): Promise<void> {
+  private enableCapture(): Promise<void> {
+    if (this.closing) return Promise.resolve()
+    const control = this.controlSequence
+    if (this.resumeCapture) {
+      // A newer resume may arrive while an older request is being cancelled.
+      return this.resumeCapture.then(() => {
+        if (control === this.controlSequence && this.capturePaused) return this.enableCapture()
+      })
+    }
+    if (!this.capturePaused) return Promise.resolve()
+    const pending = this.rpc(this.audio, 'enable', true).then(async () => {
+      if (this.closing || control !== this.controlSequence) return
+      const checkpoint = this.pausedPosition
+      const position = checkpoint && checkpoint.trackId === this.state.snapshot?.track.id
+        ? checkpoint.positionMs : this.sourcePosition()
+      this.capturePaused = false
+      this.pausedPosition = null
+      if (!this.routing) return
+      if (position === undefined) {
+        this.engine.send(JSON.stringify({ type: 'resume' }))
+        return
+      }
+      this.prepareSeek(position)
+      await this.command('seek', { positionMs: position })
+    }).finally(() => { if (this.resumeCapture === pending) this.resumeCapture = null })
+    this.resumeCapture = pending
+    return pending
+  }
+
+  private async command(action: string, extra: Record<string, unknown> = {}): Promise<number> {
     if (!this.renderer) throw new Error('网易云控制通路未连接')
     const id = Number(await this.rpc(this.renderer, 'command', { action, ...extra }))
-    if (this.lastAck >= id) return
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => { this.awaiting.delete(id); reject(new Error(`网易云未确认控制指令 ${action}`)) }, 3000)
-      this.awaiting.set(id, { resolve, reject, timer })
-    })
+    if (this.lastAck < id) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => { this.awaiting.delete(id); reject(new Error(`网易云未确认控制指令 ${action}`)) }, 3000)
+        this.awaiting.set(id, { resolve, reject, timer })
+      })
+    }
+    return id
+  }
+
+  private async waitForDevice(changeId: number, target: ExternalDevice, timeout: number): Promise<boolean> {
+    const closing = this.closing
+    const deadline = Date.now() + timeout
+    while (this.renderer && this.closing === closing && Date.now() < deadline) {
+      const snapshot = this.state.snapshot
+      const current = snapshot?.devices?.currentDevice
+      if (snapshot?.deviceAppliedId === changeId && (snapshot.devicesReadId ?? 0) > changeId &&
+          current?.type === target.type && current.id === target.id &&
+          current.deviceId === target.deviceId && current.name === target.name) return true
+      if (closing) await this.rpc(this.renderer, 'command', { action: 'devices', force: true })
+      else await this.command('devices', { force: true })
+      await new Promise(resolve => setTimeout(resolve, 200))
+    }
+    return false
   }
 
   private async connect(force: boolean): Promise<void> {
     if (this.disconnecting) await this.disconnecting
     if (this.connected || this.state.phase === 'connecting') return
-    if (process.platform !== 'win32') throw new Error('此客户端适配器目前支持 Windows 网易云音乐 3.1.41 x64')
+    if (process.platform !== 'win32') throw new Error('此客户端适配器目前支持 Windows 网易云音乐 3.1.41 / 3.1.42 x64')
     if (!existsSync(this.dllPath)) throw new Error('缺少原生虚拟输出模块，请重新构建或安装播放器')
     this.closing = false
     this.lastForce = force
+    this.lastDeviceAt = 0
+    this.lastRendererError = ''
     this.update({ ...EMPTY(), phase: 'connecting', message: '正在连接网易云音乐…' })
     try {
       // Frida is a Windows-only optionalDependency; keep the specifier opaque to tsc
@@ -278,18 +328,31 @@ export class ExternalPlayer {
           if (message.type !== 'send') return
           const payload = message.payload as Record<string, unknown>
           if (payload.event === 'error') {
-            if (script === this.renderer) this.update({ message: String(payload.message) })
-            else void this.fail(String(payload.message))
+            if (script === this.renderer) {
+              const message = String(payload.message)
+              // Keep a module/ABI-specific error over generic per-context misses.
+              if (!this.lastRendererError || /接口不匹配|模块运行时不可用|ABI|context/.test(message))
+                this.lastRendererError = message
+              this.update({ message })
+            } else void this.fail(String(payload.message))
           }
           else if (payload.event === 'snapshot') this.onSnapshot(payload.value as ExternalSnapshot)
           else if (payload.event === 'audio' && data) this.onAudio(payload as unknown as AudioPacket, data)
+          else if (payload.event === 'notice') this.update({ message: String(payload.message) })
           else if (payload.event === 'unsupported' && this.routing) void this.fail(`当前客户端流编码 ${String(payload.codec)} 尚未验证，已停止接管`)
         })
         await script.load()
       }
       const initializationDeadline = Date.now() + 20000
       while (!this.state.snapshot && Date.now() < initializationDeadline && !this.closing) await new Promise(resolve => setTimeout(resolve, 100))
-      if (!this.state.snapshot) throw new Error('尚未取得客户端脚本上下文，请确认播放器已加载')
+      if (!this.state.snapshot) {
+        let captured = 0
+        try {
+          const stats = await this.rpc(this.audio, 'snapshot') as { captured?: number }
+          captured = Number(stats?.captured) || 0
+        } catch { /* The audio script may have failed independently. */ }
+        throw new Error(`尚未取得客户端脚本上下文，请确认播放器已加载${this.lastRendererError ? `（${this.lastRendererError}）` : ''}${captured > 0 ? `；原生层已收到 ${captured} 个音频包` : ''}`)
+      }
       await this.command('devices')
       this.update({ phase: 'ready', message: force ? '已强制连接并添加虚拟设备；选择它后开始路由' : '已添加客户端虚拟设备；选择它后开始路由' })
       this.timer = setInterval(() => { void this.poll() }, 500)
@@ -307,7 +370,10 @@ export class ExternalPlayer {
     try {
       const stats = await this.rpc(this.virtual, 'snapshot') as { creations: number; buffers: number; discardedBytes: string }
       this.update({ nullBytes: stats.discardedBytes })
-      await this.command('devices')
+      if (Date.now() - this.lastDeviceAt >= 2000) {
+        this.lastDeviceAt = Date.now()
+        await this.command('devices')
+      }
       this.pollFailures = 0
       const snapshot = this.state.snapshot
       const position = this.sourcePosition(snapshot)
@@ -320,13 +386,13 @@ export class ExternalPlayer {
           if (this.state.message !== STALE_PROGRESS) this.update({ message: STALE_PROGRESS })
         } else if (position !== undefined) {
           if (this.state.message === STALE_PROGRESS) this.update({ message: '' })
-          if (this.capturePaused) this.enableCapture(position)
-          else if (this.canAutoSeek(position) && Date.now() - this.lastAudioAt > SYNC_TIMEOUT &&
+          if (this.canAutoSeek(position) && Date.now() - this.lastAudioAt > SYNC_TIMEOUT &&
               Date.now() - this.lastSeekAt > SYNC_TIMEOUT)
             await this.action('seek', position)
         }
       }
-      if (stats.buffers > 0 && this.state.snapshot?.devices?.currentDevice.name === NULL_NAME && !this.routing) {
+      if (stats.buffers > 0 && !this.routing && !this.routePending &&
+          snapshot?.devicesReadId && snapshot.devices?.currentDevice.name === NULL_NAME) {
         if (position === undefined) {
           await this.fail('客户端播放进度暂不可用，已停止接管')
           return
@@ -335,7 +401,7 @@ export class ExternalPlayer {
         this.update({ phase: 'routing', message: '客户端输出已进入黑洞，正在接收音频…' })
         // Re-read from the audible source position instead of skipping its decoder read-ahead.
         await this.action('seek', position)
-      } else if (this.routing && snapshot?.devices && snapshot.devices.currentDevice.name !== NULL_NAME) {
+      } else if (this.routing && snapshot?.devicesReadId && snapshot.devices && snapshot.devices.currentDevice.name !== NULL_NAME) {
         this.engine.send(JSON.stringify({ type: 'stop' })); this.engine.closeLive(); this.stream = ''
         this.update({ phase: 'ready', message: '客户端已切回其他设备，Rust 路由已停止' })
       }
@@ -354,10 +420,16 @@ export class ExternalPlayer {
     const previous = this.state.snapshot
     const previousPosition = this.sourcePosition(previous)
     const reported = externalPosition(value)
-    if (reported === undefined) value = {
+    const oldId = previous?.track.id
+    const sameTrack = !!oldId && oldId === value.track.id
+    if (!sameTrack) this.pausedPosition = null
+    const preservingPause = this.routing && sameTrack && (this.capturePaused || value.state === 'paused')
+    const heldPosition = this.pausedPosition?.positionMs ?? previousPosition
+    // Some clients briefly publish zero while pausing or restoring their clock.
+    if (reported === undefined || (preservingPause && reported === 0 && (heldPosition ?? 0) > 0)) value = {
       ...value,
       positionValid: false,
-      positionMs: previous?.track.id === value.track.id ? previous.positionMs : 0
+      positionMs: (preservingPause ? heldPosition : undefined) ?? (sameTrack ? previous?.positionMs ?? 0 : 0)
     }
     if (value.queue === undefined && this.state.snapshot?.queue) value = {...value,queue:this.state.snapshot.queue}
     if (this.closing) { this.state = { ...this.state, snapshot: value }; return }
@@ -366,7 +438,7 @@ export class ExternalPlayer {
       const pending = this.awaiting.get(id)
       if (pending) { clearTimeout(pending.timer); pending.resolve(); this.awaiting.delete(id) }
     }
-    if (!this.previousDevice && value.devices) {
+    if (!this.previousDevice && value.devices && value.devicesReadId !== 0) {
       const backup = join(tmpdir(), 'just-a-player-netease-output.json')
       const current = value.devices.currentDevice
       if (current.name !== NULL_NAME) {
@@ -386,12 +458,12 @@ export class ExternalPlayer {
       }
     }
     this.lastSnapshotAt = Date.now()
-    const oldId = previous?.track.id
     if (oldId !== value.track.id || previous?.state !== value.state || externalPosition(previous) !== reported)
       this.sourcePositionChangedAt = this.lastSnapshotAt
     const position = this.sourcePosition(value)
     this.update({ snapshot: value })
-    const repeated = previous && previousPosition !== undefined && position !== undefined &&
+    const repeated = previous && value.state === 'playing' &&
+      !this.capturePaused && this.seekTargetMs === null && previousPosition !== undefined && position !== undefined &&
       previous.track.durationMs > 0 && previousPosition > previous.track.durationMs - 2500 && position < 1000
     if (oldId && (oldId !== value.track.id || repeated) && this.routing) {
       const activeGeneration = Number(this.stream.split(':')[1]) || 0
@@ -402,21 +474,24 @@ export class ExternalPlayer {
       // Natural EOF is owned by NetEase. Do not issue another next/seek from
       // our local queue. Start with buffered packets from its next decoder.
     }
-    else if (previousPosition !== undefined && position !== undefined && oldId === value.track.id &&
+    else if (previous?.state === 'playing' && value.state === 'playing' &&
+        previousPosition !== undefined && position !== undefined && sameTrack &&
         this.canAutoSeek(position) && previousPosition - position > 1500) {
       this.prepareSeek(position)
       void this.command('seek',{positionMs:position}).catch(error => this.update({message:String(error)}))
     }
+    if (this.routing && this.capturePaused && value.state === 'paused' && this.seekTargetMs === null && position !== undefined)
+      this.pausedPosition = { trackId: value.track.id, positionMs: position }
     if (this.routing && value.state !== this.lastNativeState) {
       if (value.state === 'paused') {
-        this.capturePaused = true
-        this.pendingAudio = []
-        this.engine.send(JSON.stringify({ type: 'pause' }))
-        void this.rpc(this.audio, 'enable', false).catch(error => this.fail(String(error)))
+        if (!this.capturePaused) {
+          this.pauseCapture(this.seekTargetMs ?? position ?? (sameTrack ? previousPosition : undefined))
+          void this.rpc(this.audio, 'enable', false).catch(error => this.fail(String(error)))
+        }
       } else if (value.state === 'playing' && this.capturePaused) {
-        if (position !== undefined) this.enableCapture(position)
+        void this.enableCapture().catch(error => { if (!this.closing) this.update({ message: String(error) }) })
       } else if (value.state === 'playing') this.engine.send(JSON.stringify({ type: 'resume' }))
-      else {
+      else if (!preservingPause) {
         // A stopped snapshot also occurs between songs while NetEase loads the
         // next resource. Keep capture armed, including its early read-ahead.
         this.engine.closeLive(); this.stream = ''
@@ -584,7 +659,9 @@ export class ExternalPlayer {
     this.timer = null; this.coverGeneration++; this.coverAbort?.abort(); this.coverAbort = null
     this.coverLoading = false; this.coverAttempts = 0; this.coverRetryAt = 0; this.pendingAudio = []
     let released = true
-    if (this.renderer && this.state.snapshot?.devices?.currentDevice.name === NULL_NAME) {
+    const mayOwnOutput = this.routePending || this.state.snapshot?.devices?.currentDevice.name === NULL_NAME ||
+      (this.routing && !this.state.snapshot?.devicesReadId)
+    if (this.renderer && mayOwnOutput) {
       try {
         await this.rpc(this.renderer, 'command', { action: 'pause' })
         const pausedBy = Date.now() + 1500
@@ -596,28 +673,22 @@ export class ExternalPlayer {
     } else this.engine.closeLive()
     let restoreFailed = false, restored = ''
     try {
-      if (released && this.renderer && this.previousDevice && this.state.snapshot?.devices?.currentDevice.name === NULL_NAME) {
-        await this.rpc(this.renderer, 'command', { action: 'device', device: this.previousDevice })
-        const deadline = Date.now() + 3500
-        let confirmed = false
-        while (Date.now() < deadline) {
-          await this.rpc(this.renderer, 'command', { action: 'devices' })
-          await new Promise(resolve => setTimeout(resolve, 200))
-          const device = this.state.snapshot?.devices?.currentDevice
-          if (device?.type === this.previousDevice.type && device.name === this.previousDevice.name) { confirmed = true; restored = device.name; break }
-        }
-        restoreFailed = !confirmed
+      if (released && this.renderer && this.previousDevice && mayOwnOutput) {
+        const target = this.previousDevice
+        const id = Number(await this.rpc(this.renderer, 'command', { action: 'device', device: target }))
+        restoreFailed = !await this.waitForDevice(id, target, 3500)
+        if (!restoreFailed) restored = target.name
       }
       if (!released) restoreFailed = true
-      if (!this.previousDevice && this.state.snapshot?.devices?.currentDevice.name === NULL_NAME) restoreFailed = true
+      if (mayOwnOutput && (!this.previousDevice || !this.renderer)) restoreFailed = true
     } catch { restoreFailed = true /* A terminating client cannot be controlled. */ }
     for (const script of [...this.scripts].reverse()) { try { await this.rpc(script, 'stop'); await script.unload() } catch {} }
     for (const session of this.sessions) { try { await session.detach() } catch {} }
     this.scripts = []; this.sessions = []; this.renderer = this.audio = this.virtual = null
     const fallback = this.fallbackDevice
     this.previousDevice = null; this.fallbackDevice = false; this.stream = ''; this.nextFrame = 0; this.coverUrl = ''; this.lastNativeState = ''
-    this.capturePaused = false
-    this.pollFailures = 0; this.lastSnapshotAt = 0; this.lastAudioAt = 0; this.transitionAt = 0; this.resumeCapture = null
+    this.capturePaused = false; this.pausedPosition = null; this.routePending = false
+    this.pollFailures = 0; this.lastSnapshotAt = 0; this.lastAudioAt = 0; this.transitionAt = 0; this.resumeCapture = null; this.lastDeviceAt = 0
     this.audiblePositionMs = 0; this.lastSeekAt = 0
     this.sourcePositionChangedAt = Date.now()
     this.clockKey = ''; this.previousRawPts = null; this.lastSourceStream = 0; this.seekTargetMs = null; this.seekStreamFloor = 0
